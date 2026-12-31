@@ -1,0 +1,12 @@
+{
+  "name": "stackden",
+  "description": "Private Docker daemons for parallel checkouts of a project.",
+  "owner": { "name": "Łukasz Klimkiewicz" },
+  "plugins": [
+    {
+      "name": "stackden",
+      "source": "./agent",
+      "description": "Runs each project's Docker stack in its own den, so parallel checkouts never fight over ports or databases."
+    }
+  ]
+}

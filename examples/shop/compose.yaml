@@ -1,0 +1,25 @@
+services:
+  web:
+    build: ./web
+    ports: ["3000:3000"]
+    environment:
+      PGHOST: db
+      PGUSER: shop
+      PGPASSWORD: shop
+    depends_on:
+      db: { condition: service_healthy }
+
+  db:
+    image: postgres:17-alpine
+    ports: ["5432:5432"]
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: shop
+    volumes: ["orders:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "--username", "shop"]
+      interval: 2s
+      retries: 15
+
+volumes:
+  orders:

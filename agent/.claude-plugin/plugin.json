@@ -1,0 +1,8 @@
+{
+  "name": "stackden",
+  "version": "0.1.0",
+  "description": "Tells Claude which den a project uses and keeps Compose commands off the host.",
+  "author": { "name": "Łukasz Klimkiewicz" },
+  "repository": "https://github.com/lukaszkli/stackden",
+  "license": "MIT"
+}

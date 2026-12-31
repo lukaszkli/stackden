@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>stackden</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+
+<header>
+  <h1>stackden</h1>
+  <p id="disk"></p>
+</header>
+
+<p id="notice" role="status" hidden></p>
+<main id="dens" aria-live="off"></main>
+
+<dialog id="logs" aria-labelledby="logs-title">
+  <header>
+    <h2 id="logs-title"></h2>
+    <button type="button" id="logs-close">Close</button>
+  </header>
+  <pre id="logs-text" tabindex="0"></pre>
+</dialog>
+
+<noscript>The dashboard needs JavaScript. In a terminal, <code>stackden ls</code> shows the same.</noscript>
+</html>
