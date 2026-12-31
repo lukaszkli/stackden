@@ -62,6 +62,8 @@ Run `git worktree` commands on the host only: a den sees no other worktrees and 
 - `stackden doctor` checks the machine: disk space, Docker, limits.
 - After the project's directory was moved or renamed, `stackden up` in the new place takes the den along. If it
   does not find it, `stackden ls` shows the name: `stackden up --name DEN --adopt`.
+- If a den "belongs to another directory", ask the user whether this is the same project. `--adopt` gives it the
+  existing databases, `--name OTHER` a new den.
 
 ## Ask the user first
 

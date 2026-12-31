@@ -233,6 +233,14 @@ func TestTwoCopies(t *testing.T) {
 	if got := fetch(t, "GET", "http://localhost:3000/"); got != "orders: 2" {
 		t.Errorf("port 3000 leads to the wrong den: %q", got)
 	}
+	// The address answers as soon as a redeploy is done.
+	url := look(t, b).url("web")
+	for range 4 {
+		ok(t, b, "exec", "docker compose up -d --force-recreate -t 1 web && until curl -s localhost:3000; do sleep 0.1; done")
+		if out, err := exec.Command("curl", "-sS", url).CombinedOutput(); err != nil {
+			t.Errorf("right after a redeploy: %s", out)
+		}
+	}
 	if s := look(t, b); s.Active || s.url("web") == "http://localhost:3000" {
 		t.Errorf("b still has the original ports: %+v", s)
 	}
@@ -443,6 +451,81 @@ func TestLayouts(t *testing.T) {
 	}
 }
 
+// TestTwoStacks moves a project that starts a second stack from one of its folders.
+// Both have a service called db, and neither may end up with the other's name.
+func TestTwoStacks(t *testing.T) {
+	src := shop(t, "e2e-pair")
+	sh(t, src, `mkdir tools; printf 'services:\n  db:\n    image: postgres:17-alpine\n    environment: { POSTGRES_PASSWORD: x }\n    volumes: ["notes:/var/lib/postgresql/data"]\nvolumes: { notes: }\n' > tools/compose.yaml
+		echo 'up = "docker compose up -d --wait && cd tools && docker compose up -d"' > stackden.toml`)
+	ok(t, src, "trust", "--yes")
+	ok(t, src, "up")
+	order(t, src)
+	names := func(dir string) string {
+		return ok(t, dir, "exec", "docker ps --format '{{.Names}}' | sort | paste -sd ' '")
+	}
+	before := names(src)
+	moved := filepath.Join(filepath.Dir(src), "e2e-pair-moved")
+	sh(t, filepath.Dir(src), "mv e2e-pair e2e-pair-moved")
+	ok(t, moved, "trust", "--yes")
+	ok(t, moved, "up")
+	orders(t, moved, 1)
+	ok(t, filepath.Join(moved, "tools"), "exec", "docker compose up -d")
+	ok(t, moved, "exec", "docker compose -f tools/compose.yaml up -d")
+	if after := names(moved); after != before || !strings.Contains(after, "tools-db-1") || !strings.Contains(after, "e2e-pair-db-1") {
+		t.Errorf("containers before the move: %safter: %s", before, after)
+	}
+	orders(t, moved, 1)
+}
+
+// TestPlaces moves projects while something else is or comes to their old path. Every
+// project has to keep its own database.
+func TestPlaces(t *testing.T) {
+	a := shop(t, "e2e-here")
+	root := filepath.Dir(a)
+	b := filepath.Join(root, "e2e-there")
+	sh(t, root, "cp -r e2e-here e2e-there")
+	purge(t, root, "e2e-there")
+	ok(t, a, "up")
+	ok(t, b, "up")
+	order(t, a)
+	order(t, a)
+	order(t, b)
+
+	was := filepath.Join(root, "e2e-was")
+	sh(t, root, "mv e2e-here e2e-was; mv e2e-there e2e-here; mkdir -p e2e-was/src e2e-there/.idea")
+	fails(t, 3, "moved here", filepath.Join(was, "src"), "exec", "true")
+	fails(t, 3, "moved here", a, "exec", "true")
+	ok(t, a, "up")
+	orders(t, a, 1)
+	ok(t, filepath.Join(was, "src"), "up")
+	orders(t, was, 2)
+	if one, two := look(t, a).Name, look(t, was).Name; one != "e2e-there" || two != "e2e-here" {
+		t.Errorf("the dens of the swapped projects: %s and %s", one, two)
+	}
+
+	// Another project comes to the place of a stopped one, whose data it must not get.
+	ok(t, a, "stop")
+	sh(t, root, "mv e2e-here e2e-later; cp -r e2e-was e2e-here")
+	fails(t, 1, "belongs to another directory", a, "up")
+	fails(t, 1, "belongs to another directory", a, "exec", "true")
+	fails(t, 1, "belongs to another directory", a, "rm")
+	fails(t, 1, "belongs to another directory", a, "start")
+	if out := ok(t, a, "status"); !strings.Contains(out, "was replaced") {
+		t.Errorf("status in the wrong directory:\n%s", out)
+	}
+	later := filepath.Join(root, "e2e-later")
+	ok(t, later, "up")
+	orders(t, later, 1)
+
+	// It is the same project after all, cloned again.
+	ok(t, later, "rm")
+	sh(t, root, "mv e2e-later e2e-last; cp -r e2e-last e2e-later")
+	fails(t, 1, "--adopt", later, "up")
+	ok(t, later, "up", "--adopt")
+	orders(t, later, 1)
+	ok(t, later, "up")
+}
+
 func TestWorktree(t *testing.T) {
 	dir := shop(t, "e2e-tree")
 	sh(t, dir, "echo .env > .gitignore; echo COLOR=red > .env")
@@ -476,6 +559,110 @@ func TestWorktree(t *testing.T) {
 	}
 	if got := ok(t, linked, "exec", "cat .env && git branch --show-current"); got != "COLOR=red\nlogin\n" {
 		t.Errorf("worktree in the den: %q", got)
+	}
+}
+
+// TestMovedRepository renames a repository that has worktrees.
+func TestMovedRepository(t *testing.T) {
+	dir := shop(t, "e2e-repo")
+	root := filepath.Dir(dir)
+	linked, now := filepath.Join(root, "e2e-repo-login"), filepath.Join(root, "e2e-repo-now")
+	sh(t, dir, "git worktree add -q -b login "+linked+"; git worktree add -q -b nested .trees/nested")
+	purge(t, root, "e2e-repo-login")
+	ok(t, dir, "up")
+	ok(t, linked, "up")
+	order(t, linked)
+	sh(t, root, "mv e2e-repo e2e-repo-now")
+	ok(t, now, "up", "--no-stack")
+	nested := filepath.Join(now, ".trees", "nested")
+	for _, cmd := range []string{"status", "up"} {
+		r := run(t, nested, cmd)
+		if r.code == 0 || !strings.Contains(r.err, "git worktree repair") {
+			t.Errorf("%s in a worktree without its repository: %+v", cmd, r)
+		}
+	}
+	if r := run(t, linked, "up"); r.code != 0 || !strings.Contains(r.err, "git worktree repair") {
+		t.Errorf("up in a worktree with a den, but without its repository: %+v", r)
+	}
+	sh(t, now, "git worktree repair "+linked+" "+nested)
+	fails(t, 3, "--from e2e-repo", nested, "status")
+	ok(t, linked, "stop")
+	fails(t, 1, "have changed", linked, "start")
+	ok(t, linked, "up")
+	orders(t, linked, 1)
+	if got := ok(t, linked, "exec", "git branch --show-current"); got != "login\n" {
+		t.Errorf("git in the den of a worktree whose repository was moved: %q", got)
+	}
+}
+
+// interrupt starts stackden, sends it a signal some time after it has said a phrase,
+// and returns what it said and how long it took to end.
+func interrupt(t *testing.T, dir string, sig syscall.Signal, phrase string, after time.Duration, args ...string) (said string, code int, took time.Duration) {
+	t.Helper()
+	cmd := exec.Command(*bin, args...)
+	cmd.Dir = dir
+	errs, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var sent time.Time
+	for lines := bufio.NewScanner(errs); lines.Scan(); {
+		said += lines.Text() + "\n"
+		if sent.IsZero() && strings.Contains(lines.Text(), phrase) {
+			time.Sleep(after)
+			sent = time.Now()
+			_ = cmd.Process.Signal(sig)
+		}
+	}
+	_ = cmd.Wait()
+	return said, cmd.ProcessState.ExitCode(), time.Since(sent)
+}
+
+// TestInterruptedUp ends `up` in the middle of its steps. They must not go on in the
+// den and spoil what the next `up` does.
+func TestInterruptedUp(t *testing.T) {
+	dir := shop(t, "e2e-stop")
+	sh(t, dir, `echo 'setup = ["sleep 600"]' > stackden.toml`)
+	ok(t, dir, "trust", "--yes")
+	if said, code, took := interrupt(t, dir, syscall.SIGINT, "creating den", 8*time.Second, "up"); code != 130 || took > 10*time.Second {
+		t.Errorf("Ctrl-C during setup: exit %d after %s\n%s", code, took, said)
+	}
+	sh(t, dir, "rm stackden.toml")
+
+	slow := func(dir, then string) {
+		sh(t, dir, "git checkout -q web/Dockerfile; echo 'RUN sleep 12"+then+"' >> web/Dockerfile")
+	}
+	slow(dir, "")
+	if said, code, took := interrupt(t, dir, syscall.SIGINT, "running: docker compose up", 5*time.Second, "up"); code != 130 || took > 10*time.Second {
+		t.Errorf("Ctrl-C during a build: exit %d after %s\n%s", code, took, said)
+	}
+	if r := run(t, dir, "exec", "pgrep -af 'compose|buildx|bake' | grep -v pgrep"); r.out != "" {
+		t.Errorf("still running after Ctrl-C:\n%s", r.out)
+	}
+	sh(t, dir, "git checkout -q web/Dockerfile; sed -i 's/orders: /repaired: /' web/page.sh")
+	ok(t, dir, "up")
+	time.Sleep(10 * time.Second) // the first build would be done by now
+	if got := fetch(t, "GET", look(t, dir).url("web")+"/"); got != "repaired: 0" {
+		t.Errorf("an interrupted build has replaced the stack: %q", got)
+	}
+
+	// The first build of a copy is cut off. Its images still are those of the source.
+	root := filepath.Dir(dir)
+	sh(t, root, "cp -r e2e-stop e2e-stop-copy; sed -i 's/repaired: /copy: /' e2e-stop-copy/web/page.sh")
+	purge(t, root, "e2e-stop-copy")
+	ok(t, dir, "stop")
+	two := filepath.Join(root, "e2e-stop-copy")
+	slow(two, " && exit 7")
+	if said, code, _ := interrupt(t, two, syscall.SIGTERM, "running: docker compose up", 5*time.Second, "up", "--from", "e2e-stop"); code != 143 {
+		t.Errorf("SIGTERM during the first build of a copy: exit %d\n%s", code, said)
+	}
+	sh(t, two, "git checkout -q web/Dockerfile")
+	ok(t, two, "up")
+	if got := fetch(t, "GET", look(t, two).url("web")+"/"); got != "copy: 0" {
+		t.Errorf("the copy runs the code of its source: %q", got)
 	}
 }
 
@@ -553,6 +740,21 @@ func TestExec(t *testing.T) {
 	sh(t, dir, "test -e ran-pty")
 	sh(t, dir, *bin+" exec touch ran-null >/dev/null </dev/null && test -e ran-null")
 
+	// timeout puts the command into the background of the terminal.
+	sh(t, dir, "printf '%s\n' 'timeout 5 "+*bin+" exec echo hello' 'echo code $?' > limited.sh")
+	if got := pty("bash limited.sh"); got != "hello\ncode 0" {
+		t.Errorf("exec with a limit, in a script on a terminal: %q", got)
+	}
+	// Compose stops its services one after the other, and needs the time to do so.
+	sh(t, dir, `printf 'services:\n  a:\n    image: postgres:17-alpine\n    entrypoint: sleep infinity\n    depends_on: [b]\n  b:\n    image: postgres:17-alpine\n    entrypoint: sleep infinity\n' > slow.yaml`)
+	sh(t, dir, "timeout -s INT 6 "+*bin+" exec docker compose -f slow.yaml up >/dev/null 2>&1 || true")
+	if got := ok(t, dir, "exec", "docker", "ps", "-q"); got != "" {
+		t.Errorf("containers left by an interrupted `docker compose up`: %q", got)
+	}
+	if got := ok(t, dir, "exec", "stackden exec nosuch arg; echo $?"); got != "127\n" {
+		t.Errorf("a missing program inside a den: %q", got)
+	}
+
 	// logs and jobs must not read what is meant for the next command.
 	if got := sh(t, dir, "printf 'a\nb\n' | while read -r x; do "+*bin+" job ls >/dev/null; echo $x; done"); got != "a\nb" {
 		t.Errorf("stackden job took the input of the loop: %q", got)
@@ -603,10 +805,23 @@ func TestExec(t *testing.T) {
 	if got := ok(t, dir, "job", "logs", "j", "-f"); got != "one\ntwo\n" {
 		t.Errorf("job log: %q", got)
 	}
+	if got := ok(t, dir, "job", "logs", "j", "-n", "0"); got != "" {
+		t.Errorf("the last 0 lines: %q", got)
+	}
 
 	// Names that only the outer resolver knows also work in the den's containers.
 	ok(t, dir, "exec", "docker", "run", "--rm", "alpine", "nslookup", "example.com")
 	ok(t, dir, "exec", "docker", "run", "--rm", "--memory", "64m", "alpine", "true")
+
+	// The den stops while somebody waits for a job.
+	ok(t, dir, "job", "start", "cut", "sleep 4248")
+	waited := make(chan result, 1)
+	go func() { waited <- run(t, dir, "job", "wait", "cut") }()
+	time.Sleep(2 * time.Second)
+	ok(t, dir, "stop")
+	if r := <-waited; r.code != 125 || !strings.Contains(r.err, "was cut off") {
+		t.Errorf("a job that is cut off: %+v", r)
+	}
 }
 
 func TestSameMoment(t *testing.T) {
@@ -621,6 +836,27 @@ func TestSameMoment(t *testing.T) {
 		}
 	}
 	orders(t, dir, 0)
+
+	// Two clones with the same folder name, for example for two agents.
+	twins := make(chan status, 2)
+	for _, parent := range []string{"x", "y"} {
+		clone := filepath.Join(filepath.Dir(dir), parent, "e2e-twin")
+		sh(t, filepath.Dir(dir), "mkdir "+parent+"; cp -r e2e-same "+clone)
+		t.Cleanup(func() {
+			if s := run(t, clone, "rm", "--purge", "--yes"); s.code != 0 {
+				t.Error(s.err)
+			}
+		})
+		go func() {
+			if r := run(t, clone, "up", "--no-stack"); r.code != 0 {
+				t.Errorf("up in %s: exit %d\n%s", clone, r.code, r.err)
+			}
+			twins <- look(t, clone)
+		}()
+	}
+	if one, two := <-twins, <-twins; one.Name == two.Name || one.State != "running" || two.State != "running" {
+		t.Errorf("two clones: %+v and %+v", one, two)
+	}
 
 	// A service that crashes as soon as it runs is not reported as running.
 	sh(t, dir, `sed -i 's/^  db:/  crash:\n    image: postgres:17-alpine\n    entrypoint: sh -c "sleep 0.5; exit 3"\n&/' compose.yaml`)
@@ -680,6 +916,11 @@ func TestHooks(t *testing.T) {
 	ok(t, dir, "up", "--no-stack")
 	if r := hook("guard", "docker compose up"); r.code != 2 || !strings.Contains(r.err, "stackden exec docker compose") {
 		t.Errorf("guard: %+v", r)
+	}
+	link := filepath.Join(filepath.Dir(dir), "link")
+	sh(t, dir, "ln -s "+dir+" "+link)
+	if r := hook("guard", "cd "+link+" && docker compose up"); r.code != 2 || strings.Contains(r.err, "outside") {
+		t.Errorf("guard, through a link: %+v", r)
 	}
 	if r := hook("guard", "stackden exec docker compose up"); r != (result{}) {
 		t.Errorf("guard stops its own advice: %+v", r)

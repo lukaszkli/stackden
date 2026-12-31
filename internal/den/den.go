@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ const StopGrace = 75 * time.Second
 // Spec is everything needed to create the container again.
 type Spec struct {
 	Dir     string `json:"dir"`
-	Project string `json:"project,omitempty"` // COMPOSE_PROJECT_NAME, when it must differ from the directory name
+	Project string `json:"project,omitempty"` // Compose project of the stack in Dir, when it must differ from the directory name
 	Memory  string `json:"memory,omitempty"`
 	GPU     bool   `json:"gpu,omitempty"`
 	Image   string `json:"image,omitempty"` // custom image; empty means the default one
@@ -49,6 +50,7 @@ type Den struct {
 	ImageID string
 	State   string // Docker's state: running, exited, restarting, created
 	IP      string
+	Binds   []string // host directories it has mounted
 	Spec    Spec
 }
 
@@ -111,6 +113,11 @@ func List(ctx context.Context, e *engine.Client) ([]Den, error) {
 		if n, ok := c.NetworkSettings.Networks[api.Network]; ok {
 			d.IP = n.IPAddress
 		}
+		for _, m := range c.Mounts {
+			if m.Type == "bind" {
+				d.Binds = append(d.Binds, m.Source)
+			}
+		}
 		dens = append(dens, d)
 	}
 	sort.Slice(dens, func(i, j int) bool { return dens[i].Name < dens[j].Name })
@@ -127,31 +134,9 @@ func ByName(dens []Den, name string) (Den, bool) {
 	return Den{}, false
 }
 
-// ForDir finds the den responsible for a directory: the one created for the
-// directory itself or its closest parent. A linked git worktree is a checkout of
-// its own, so the search never leaves it to pick the den of the main checkout.
-func ForDir(dens []Den, dir string) (Den, bool) {
-	for {
-		for _, d := range dens {
-			if d.Spec.Dir == dir {
-				return d, true
-			}
-		}
-		if r, ok := gitinfo.At(dir); ok && r.Worktree {
-			return Den{}, false
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return Den{}, false
-		}
-		dir = parent
-	}
-}
-
-// UniqueName makes a second den of the same name possible. The same directory
-// always gets the same one.
-func UniqueName(base, dir string) string {
-	sum := sha256.Sum256([]byte(dir))
+// UniqueName makes a second den of the same name possible, told apart by seed.
+func UniqueName(base, seed string) string {
+	sum := sha256.Sum256([]byte(seed))
 	return base + "-" + hex.EncodeToString(sum[:2])
 }
 
@@ -166,10 +151,8 @@ func NewToken() string {
 
 // Leftover is data kept from a den whose container was removed.
 type Leftover struct {
-	Name  string    `json:"name"`
-	Dir   string    `json:"dir"`
-	DirID string    `json:"-"` // see api.DirID
-	Used  time.Time `json:"-"`
+	Name string `json:"name"`
+	Dir  string `json:"dir"`
 }
 
 // Leftovers lists kept data without a den.
@@ -228,14 +211,14 @@ func CreateArgs(name string, s Spec, imageRef, version string) (args []string, l
 		a = append(a, "--mount", bind(m, m, false))
 	}
 	if s.Project != "" {
-		a = append(a, "--env", "COMPOSE_PROJECT_NAME="+s.Project)
+		a = append(a, "--env", api.EnvProject+"="+s.Project)
 	}
 	if s.Memory != "" {
 		a = append(a, "--memory", s.Memory, "--memory-swap", s.Memory)
 	}
 	if s.GPU {
 		if wslGPU() {
-			a = append(a, "--mount", bind("/usr/lib/wsl", "/usr/lib/wsl", true))
+			a = append(a, "--mount", bind(wslLibs, wslLibs, true))
 		} else {
 			a = append(a, "--gpus", "all")
 		}
@@ -267,7 +250,10 @@ func ExposesHome(dir string) bool {
 func mounts(dir string) []string {
 	want := []string{dir}
 	if r, ok := gitinfo.Find(dir); ok && !ExposesHome(r.Dir) {
-		want = append(want, r.Dir, r.CommonDir)
+		want = append(want, r.Dir)
+		if !r.Broken {
+			want = append(want, r.CommonDir)
+		}
 	}
 	var out []string
 	for i, p := range want {
@@ -282,6 +268,16 @@ func mounts(dir string) []string {
 		}
 	}
 	return out
+}
+
+// BindsChanged reports whether the den would get other directories mounted if it was
+// made now. The repository of a worktree can have moved, for example.
+func (d Den) BindsChanged() bool {
+	have := slices.DeleteFunc(slices.Clone(d.Binds), func(p string) bool { return p == wslLibs })
+	want := mounts(d.Spec.Dir)
+	slices.Sort(have)
+	slices.Sort(want)
+	return !slices.Equal(have, want)
 }
 
 // inside reports whether p is strictly below dir.
@@ -303,8 +299,10 @@ func bind(src, dst string, readonly bool) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+const wslLibs = "/usr/lib/wsl"
+
 func wslGPU() bool {
 	_, dev := os.Stat("/dev/dxg")
-	_, lib := os.Stat("/usr/lib/wsl/lib")
+	_, lib := os.Stat(wslLibs + "/lib")
 	return dev == nil && lib == nil
 }

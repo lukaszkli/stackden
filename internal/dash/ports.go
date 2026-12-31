@@ -25,6 +25,9 @@ import (
 const (
 	firstPort = 21001
 	lastPort  = 21999
+
+	// From here on, Docker picks ports for containers that leave the choice to it.
+	firstRandom = 32768
 )
 
 // saved is what the dashboard remembers between restarts.
@@ -41,10 +44,16 @@ type target struct {
 
 type listener struct {
 	target    target
-	listeners []net.Listener
+	listeners []net.Listener // none if err is set or the port was closed for lack of use
 	conns     map[net.Conn]struct{}
 	err       string
+	unused    time.Time // since when nothing listens on the port in the den
 }
+
+// grace is how long a host port stays open when nothing listens behind it. Services
+// that restart are away for a moment, and nobody should have to wait for the next
+// look at the den to reach them again. Random ports do not come back.
+const grace = 10 * time.Second
 
 // forwarder owns all listening sockets on the host.
 type forwarder struct {
@@ -97,7 +106,6 @@ func (f *forwarder) assign(den string, port int, want map[int]target) int {
 // forgetRandom frees the host ports of containers that let Docker pick a port and
 // are gone. Test suites start hundreds of those, each with another number.
 func (f *forwarder) forgetRandom(want map[int]target) {
-	const firstRandom = 32768
 	for _, ports := range f.saved.Ports {
 		for key, host := range ports {
 			_, now := want[host]
@@ -213,17 +221,46 @@ func (f *forwarder) sync(dens []api.Den, ends map[string]endpoint, kept map[stri
 			want[p.Port] = target{d.Name, p.Port}
 		}
 	})
+	running := map[string]bool{}
+	for _, d := range dens {
+		_, running[d.Name] = ends[d.Name]
+	}
 	for port, l := range f.open {
-		if t, ok := want[port]; !ok || t != l.target {
-			l.close()
-			delete(f.open, port)
+		t, wanted := want[port]
+		// An original port is its den's only until another den gets them.
+		still := l.target.port < firstRandom &&
+			(f.saved.Ports[l.target.den][strconv.Itoa(l.target.port)] == port || l.target.den == f.saved.Active)
+		switch {
+		case wanted && t == l.target:
+			l.unused = time.Time{}
+			continue
+		case !wanted && still && running[l.target.den] && l.err == "":
+			// Connections are left alone. A program can stop listening while it serves
+			// them, as Java does for a debugger.
+			if l.unused.IsZero() {
+				l.unused = time.Now()
+			}
+			if time.Since(l.unused) < grace {
+				continue
+			}
+			l.stop()
+			if len(l.conns) > 0 {
+				continue
+			}
 		}
+		l.close()
+		delete(f.open, port)
 	}
 	for port, t := range want {
-		if l, ok := f.open[port]; ok && l.err == "" {
+		l := f.open[port]
+		if l != nil && l.listeners != nil {
 			continue
 		}
-		f.open[port] = f.listen(port, t)
+		fresh := f.listen(port, t)
+		if l != nil {
+			fresh.conns = l.conns
+		}
+		f.open[port] = fresh
 	}
 	each(func(d *api.Den, p *api.Port) {
 		p.URL = ""
@@ -280,10 +317,16 @@ func (f *forwarder) listen(port int, t target) *listener {
 	return l
 }
 
-func (l *listener) close() {
+// stop refuses new connections.
+func (l *listener) stop() {
 	for _, ln := range l.listeners {
 		ln.Close()
 	}
+	l.listeners = nil
+}
+
+func (l *listener) close() {
+	l.stop()
 	for c := range l.conns {
 		c.Close()
 	}

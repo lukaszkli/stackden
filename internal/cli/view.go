@@ -25,8 +25,9 @@ type view struct {
 	Active    bool   `json:"active"` // owns the original port numbers
 	Dashboard string `json:"dashboard,omitempty"`
 
-	owner string // the den that owns the original ports, if any
-	away  bool   // commands need the den's name, because the user is elsewhere
+	owner    string // the den that owns the original ports, if any
+	away     bool   // commands need the den's name, because the user is elsewhere
+	replaced bool   // another directory has taken the place of the den's
 }
 
 // look collects the state of all dens, from the dashboard when it runs and from
@@ -75,8 +76,9 @@ func (a *app) view(name string) (view, error) {
 	}
 	for _, d := range st.Dens {
 		if d.Name == name {
-			d.Missing = missing(d.Dir)
-			return view{Den: d, Active: st.Active == name, Dashboard: url, owner: st.Active, away: !a.isHere(name)}, nil
+			h := home(name, d.Dir)
+			d.Missing = h.Missing()
+			return view{Den: d, Active: st.Active == name, Dashboard: url, owner: st.Active, away: !a.isHere(name), replaced: h.Away()}, nil
 		}
 	}
 	return view{}, fmt.Errorf("den %q disappeared", name)
@@ -201,9 +203,10 @@ func broken(s api.Service) bool {
 }
 
 // signalled reports whether a service was ended from outside, as in a shutdown.
+// Docker reports 255 after a crash of the den.
 func signalled(s api.Service) bool {
 	state := serviceState(s)
-	return state == "exited (143)" || state == "exited (137)"
+	return state == "exited (143)" || state == "exited (137)" || state == "exited (255)"
 }
 
 // hints says what is wrong or could be done next, most important first.
@@ -216,6 +219,10 @@ func (v view) hints() []string {
 	}
 	if v.Missing {
 		add("Its directory is gone. If you moved the project, run this in the new place: stackden up --name %s --adopt", v.Name)
+		return h
+	}
+	if v.replaced && !v.DirGone {
+		add("Its directory was replaced: the den was made for another one that was here before. Settle that first: %s", up)
 		return h
 	}
 	switch v.State {
@@ -320,8 +327,12 @@ func (a *app) list(args []string) error {
 	if err != nil {
 		return err
 	}
-	for i := range st.Dens {
-		st.Dens[i].Missing = missing(st.Dens[i].Dir)
+	where := map[string]den.Home{}
+	for _, h := range homes(dens, left) {
+		where[h.Name] = h
+	}
+	for i, d := range st.Dens {
+		st.Dens[i].Missing = where[d.Name].Missing()
 	}
 	if *asJSON {
 		return printJSON(struct {
@@ -357,6 +368,8 @@ func (a *app) list(args []string) error {
 			}
 			if d.Missing {
 				dir += " (gone)"
+			} else if where[d.Name].Away() {
+				dir += " (replaced)"
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s", name, d.State, services, mem, d.Branch, dir)
 			if *size {
@@ -370,13 +383,14 @@ func (a *app) list(args []string) error {
 		}
 	}
 	for _, l := range left {
-		again := "stackden up"
-		if missing(l.Dir) {
+		again := fmt.Sprintf("stackden up --name %s` there", l.Name)
+		switch f := den.Locate(homes(dens, left), l.Dir); {
+		case where[l.Name].Missing():
 			again = fmt.Sprintf("stackden up --name %s --adopt` in its new place", l.Name)
-		} else if own, _, _ := ownData(left, l.Dir); own.Name != l.Name {
-			again = fmt.Sprintf("stackden up --name %s` there", l.Name)
-		} else {
-			again += "` there"
+		case where[l.Name].Away():
+			again = fmt.Sprintf("stackden up --name %s --adopt` there", l.Name)
+		case f.Name == l.Name && len(f.Rival) == 0:
+			again = "stackden up` there"
 		}
 		fmt.Printf("\nKept data of removed den %q (%s). `%s uses it again; `stackden rm --purge %s` deletes it.\n", l.Name, l.Dir, again, l.Name)
 	}

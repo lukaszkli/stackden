@@ -36,9 +36,11 @@ RUN case "$(dpkg --print-architecture)" in amd64) arch=x64 ;; arm64) arch=arm64 
 # the uid of the person on the host when a den starts.
 RUN userdel --remove ubuntu \
  && useradd --create-home --uid 1000 --shell /bin/bash --groups docker dev \
- && echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev \
+ && printf '%s\n' 'dev ALL=(ALL) NOPASSWD:ALL' 'Defaults env_keep += "STACKDEN_DIR STACKDEN_PROJECT"' > /etc/sudoers.d/dev \
  && echo 'export PATH=/home/dev/.local/bin:$PATH' > /etc/profile.d/stackden.sh \
- && install -d -o dev -g dev /home/dev/.local /home/dev/.local/bin
+ && install -d -o dev -g dev /home/dev/.local /home/dev/.local/bin \
+ && mkdir -p /usr/local/lib/docker/cli-plugins \
+ && ln -s /usr/local/bin/stackden /usr/local/lib/docker/cli-plugins/docker-compose
 
 # Global npm packages go to the home volume, so they outlive the container.
 ENV LANG=C.UTF-8 \

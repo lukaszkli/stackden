@@ -96,8 +96,8 @@ func Lock(ctx context.Context, name string, waiting func()) (unlock func(), err 
 // be changed, so they only tell how a den started out.
 type Kept struct {
 	Dir     string    `json:"dir"`
-	DirID   string    `json:"dir_id,omitempty"`  // see api.DirID
-	Project string    `json:"project,omitempty"` // COMPOSE_PROJECT_NAME
+	DirID   string    `json:"dir_id,omitempty"`  // see api.LastingID
+	Project string    `json:"project,omitempty"` // see den.Spec
 	Memory  string    `json:"memory,omitempty"`
 	GPU     bool      `json:"gpu,omitempty"`
 	Copied  bool      `json:"copied,omitempty"` // a copy of another den whose stack was not up yet

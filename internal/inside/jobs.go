@@ -251,10 +251,14 @@ func StopJob(name string) error {
 			return err
 		}
 	}
-	return endGroup(j.PID, syscall.SIGTERM, 10*time.Second)
+	return endGroup(j.PID, syscall.SIGTERM, patience)
 }
 
 func groupAlive(pid int) bool { return syscall.Kill(-pid, 0) != syscall.ESRCH }
+
+// patience is how long a command may take to end when it is asked to. Compose in the
+// foreground stops one service after the other and gives each of them ten seconds.
+const patience = time.Minute
 
 // endGroup asks a process group to end and forces it after a while.
 func endGroup(pid int, ask syscall.Signal, patience time.Duration) error {
@@ -282,9 +286,12 @@ func PrintJobLog(ctx context.Context, w io.Writer, name string, tail int, follow
 	}
 	defer f.Close()
 	if tail > 0 {
-		if err := seekTail(f, tail); err != nil {
-			return err
-		}
+		err = seekTail(f, tail)
+	} else {
+		_, err = f.Seek(0, io.SeekEnd)
+	}
+	if err != nil {
+		return err
 	}
 	if _, err := io.Copy(w, f); err != nil || !follow {
 		return err
@@ -361,11 +368,17 @@ func Run(id string, args []string) error {
 }
 
 // Kill ends a command started by Run with the signal its caller got. That can be so
-// early that the command has not started yet.
+// early that the command has not started yet. PIPE means that nobody reads its output
+// any more.
 func Kill(id, sig string) error {
-	ask, ok := map[string]syscall.Signal{"INT": syscall.SIGINT, "TERM": syscall.SIGTERM, "HUP": syscall.SIGHUP}[sig]
+	ask, ok := map[string]syscall.Signal{"INT": syscall.SIGINT, "TERM": syscall.SIGTERM, "HUP": syscall.SIGHUP,
+		"KILL": syscall.SIGKILL, "PIPE": syscall.SIGTERM}[sig]
 	if !ok {
 		return fmt.Errorf("unknown signal %q", sig)
+	}
+	limit := patience
+	if sig == "PIPE" {
+		limit = 5 * time.Second
 	}
 	path := filepath.Join(runDir, "exec", filepath.Base(id))
 	raw, err := os.ReadFile(path)
@@ -380,7 +393,7 @@ func Kill(id, sig string) error {
 	if err != nil || pid <= 1 {
 		return errors.New("bad pid")
 	}
-	return endGroup(pid, ask, 5*time.Second)
+	return endGroup(pid, ask, limit)
 }
 
 // tidy deletes what Run wrote for commands that have ended.

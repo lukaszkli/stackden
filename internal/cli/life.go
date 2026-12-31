@@ -35,6 +35,18 @@ func (a *app) pick(names []string, all bool) ([]den.Den, error) {
 
 const manyArgs = 100
 
+// each changes several dens. A den that fails does not keep the others from their turn.
+func (a *app) each(dens []den.Den, change func(den.Den) error) error {
+	var errs []error
+	for _, d := range dens {
+		if a.ctx.Err() != nil {
+			break
+		}
+		errs = append(errs, change(d))
+	}
+	return errors.Join(append(errs, a.ctx.Err())...)
+}
+
 // locked runs a change of one den while no other stackden command works on it, and
 // with the state it has then: between two dens, minutes can pass.
 func (a *app) locked(d den.Den, change func(den.Den) error) error {
@@ -60,14 +72,35 @@ func (a *app) start(args []string) error {
 	if err != nil {
 		return err
 	}
-	for _, d := range dens {
-		if err := a.locked(d, func(d den.Den) error { return a.m.Start(a.ctx, d) }); err != nil {
+	if err := a.each(dens, func(d den.Den) error {
+		if err := a.locked(d, a.startOnly); err != nil {
 			return err
 		}
 		fmt.Printf("%s is running\n", d.Name)
+		return nil
+	}); err != nil {
+		return err
 	}
 	_, err = a.ensureDash()
 	return err
+}
+
+// startOnly starts a den without looking after its project, which is up to `up`.
+func (a *app) startOnly(d den.Den) error {
+	h := home(d.Name, d.Spec.Dir)
+	msg := ""
+	switch {
+	case h.Missing():
+		return problem{msg: fmt.Sprintf("the directory of den %q is gone: %s", d.Name, h.Dir), try: "stackden up, in the project's new place"}
+	case h.Away():
+		msg = replaced(h).msg
+	case d.State != "running" && d.BindsChanged():
+		msg = fmt.Sprintf("the directories that den %q needs have changed", d.Name)
+	}
+	if msg != "" {
+		return problem{msg: msg, try: "stackden up " + quote(d.Spec.Dir)}
+	}
+	return a.m.Start(a.ctx, d)
 }
 
 func (a *app) stop(args []string) error {
@@ -81,17 +114,17 @@ func (a *app) stop(args []string) error {
 	if err != nil {
 		return err
 	}
-	for _, d := range dens {
+	return a.each(dens, func(d den.Den) error {
 		if d.State != "running" && d.State != "restarting" {
-			continue
+			return nil
 		}
 		a.warnJobs(d)
 		if err := a.m.Stop(a.ctx, d); err != nil {
 			return err
 		}
 		fmt.Printf("%s is stopped\n", d.Name)
-	}
-	return nil
+		return nil
+	})
 }
 
 func (a *app) remove(args []string) error {
@@ -111,7 +144,7 @@ func (a *app) remove(args []string) error {
 		return err
 	}
 	if len(pos) == 0 {
-		d, err := a.find("")
+		d, err := a.findOwn("")
 		if err != nil {
 			return err
 		}
@@ -138,17 +171,16 @@ func (a *app) remove(args []string) error {
 			return fmt.Errorf("nothing was deleted")
 		}
 	}
+	var those []den.Den
 	for _, n := range pos {
-		data, _ := keptData(left, n)
-		dir := data.Dir
-		if d, ok := den.ByName(dens, n); ok {
-			dir = d.Spec.Dir
+		d, ok := den.ByName(dens, n)
+		if !ok {
+			data, _ := keptData(left, n)
+			d = den.Den{Name: n, Spec: den.Spec{Dir: data.Dir}}
 		}
-		if err := a.removeOne(n, dir, *purge); err != nil {
-			return err
-		}
+		those = append(those, d)
 	}
-	return nil
+	return a.each(those, func(d den.Den) error { return a.removeOne(d.Name, d.Spec.Dir, *purge) })
 }
 
 func (a *app) removeOne(name, dir string, purge bool) error {
@@ -162,7 +194,7 @@ func (a *app) removeOne(name, dir string, purge bool) error {
 		return err
 	}
 	if d, ok := den.ByName(dens, name); ok {
-		a.remember(name, d.Spec)
+		a.remember(name, d.Spec, false)
 		a.warnJobs(d)
 		if err := a.m.Remove(a.ctx, d); err != nil {
 			return err
@@ -235,10 +267,13 @@ func (a *app) upgrade(args []string) error {
 	if err != nil {
 		return err
 	}
-	for _, d := range dens {
-		if missing(d.Spec.Dir) {
+	err = a.each(dens, func(d den.Den) error {
+		if h := home(d.Name, d.Spec.Dir); h.Missing() {
 			note("%s: skipped, its directory %s is gone", d.Name, d.Spec.Dir)
-			continue
+			return nil
+		} else if h.Away() {
+			note("%s: skipped. %s", d.Name, replaced(h).msg)
+			return nil
 		}
 		cfg, err := a.config(d.Spec.Dir)
 		if err != nil {
@@ -249,11 +284,11 @@ func (a *app) upgrade(args []string) error {
 				return err
 			}
 		}
-		if err := a.locked(d, func(d den.Den) error {
+		return a.locked(d, func(d den.Den) error {
 			spec := d.Spec
 			spec.Image, spec.GPU = cfg.Image, spec.GPU || cfg.GPU || *gpu
 			spec.Memory = strings.TrimPrefix(cmp.Or(*memory, cfg.Memory, spec.Memory), "none")
-			if spec == d.Spec && (spec.Image != "" || d.ImageID == current) && !*force {
+			if spec == d.Spec && (spec.Image != "" || d.ImageID == current) && !d.BindsChanged() && !*force {
 				fmt.Printf("%s is up to date\n", d.Name)
 				return nil
 			}
@@ -262,9 +297,10 @@ func (a *app) upgrade(args []string) error {
 			}
 			fmt.Printf("%s is upgraded\n", d.Name)
 			return nil
-		}); err != nil {
-			return err
-		}
+		})
+	})
+	if err != nil {
+		return err
 	}
 	_, err = a.ensureDash()
 	return err
@@ -288,7 +324,7 @@ func (a *app) recreate(d den.Den, spec den.Spec, cfg config.Config) error {
 		}
 		return err
 	}
-	a.remember(d.Name, spec)
+	a.remember(d.Name, spec, false)
 	fresh, err := a.find(d.Name)
 	if err != nil {
 		return err

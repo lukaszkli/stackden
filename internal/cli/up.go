@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lukaszkli/stackden/internal/api"
 	"github.com/lukaszkli/stackden/internal/config"
 	"github.com/lukaszkli/stackden/internal/den"
@@ -43,7 +45,7 @@ func (a *app) up(args []string) error {
 	name := f.String("name", "", "name of a new den (default: the directory's name)")
 	from := f.String("from", "", "fill a new den with a copy of this den's databases, images and caches")
 	pause := f.Bool("pause-source", false, "with --from: stop the source den during the copy if it is running")
-	adopt := f.Bool("adopt", false, "take over the den or kept data of a project that was moved here")
+	adopt := f.Bool("adopt", false, "take over the den or kept data of a project that was moved here or cloned again")
 	memory := f.String("memory", "", "memory limit of a new den, for example 8g")
 	gpu := f.Bool("gpu", false, "give a new den access to the GPU")
 	empty := f.Bool("no-stack", false, "do not bring the stack up")
@@ -73,12 +75,17 @@ func (a *app) up(args []string) error {
 		}
 	}
 
-	dens, d, dir, unlock, err := a.claim(dir)
+	p, unlock, err := a.claim(dir)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	exists := d.Name != ""
+	dir = p.dir
+	o := newDen{*name, *from, *memory, *pause, *adopt, *gpu}
+	d, exists, err := a.decide(p, &o)
+	if err != nil {
+		return err
+	}
 	if exists && *adopt && *name != "" && *name != d.Name {
 		return problem{msg: fmt.Sprintf("this directory already has the den %q, so it cannot take over %q as well", d.Name, *name),
 			try: fmt.Sprintf("stackden rm %s, then stackden up --name %s --adopt", d.Name, *name), code: exitUsage}
@@ -96,22 +103,11 @@ func (a *app) up(args []string) error {
 	}
 
 	if exists {
-		if d.State == "running" && a.replaced(d) {
-			note("%s was replaced while den %s was running; restarting the den to pick up the new one", dir, d.Name)
-			a.warnJobs(d)
-			if err := a.m.Stop(a.ctx, d); err != nil {
-				return err
-			}
-			d.State = "exited"
-		}
-		if d.State != "running" {
-			note("starting den %s", d.Name)
-		}
-		if err := a.m.Start(a.ctx, d); err != nil {
-			return err
-		}
-		a.remember(d.Name, d.Spec)
-	} else if d, err = a.create(dens, dir, cfg, newDen{*name, *from, *memory, *pause, *adopt, *gpu}); err != nil {
+		d, err = a.revive(d, cfg)
+	} else {
+		d, err = a.create(p, cfg, o)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -148,39 +144,166 @@ func (a *app) up(args []string) error {
 	return nil
 }
 
-// claim finds the den a directory belongs to, or the directory a new den is for.
-// Until unlock, no other stackden process changes that den: several agents in one
-// project tend to run `stackden up` at the same moment.
-func (a *app) claim(from string) (dens []den.Den, d den.Den, dir string, unlock func(), err error) {
+// project is a directory and the den or kept data that belongs to it.
+type project struct {
+	dir   string // where its den is or would be made for
+	found den.Found
+	dens  []den.Den
+	left  []den.Leftover
+}
+
+// survey finds the project that a directory is part of.
+func (a *app) survey(from string) (p project, err error) {
+	if p.dens, err = den.List(a.ctx, a.engine); err != nil {
+		return p, err
+	}
+	if p.left, err = a.leftovers(p.dens); err != nil {
+		return p, err
+	}
+	p.dir = projectDir(from)
+	p.found = den.Locate(homes(p.dens, nil), from)
+	// Kept data of a parent directory says nothing about a project of its own.
+	if all := den.Locate(homes(p.dens, p.left), from); all.Kept &&
+		(all.At == p.found.At || p.found.Place == den.Nowhere && (all.At == p.dir || !isProject(p.dir))) {
+		p.found = all
+	}
+	if p.found.Place != den.Nowhere {
+		p.dir = p.found.At
+	}
+	return p, nil
+}
+
+// homes lists the directories that dens and kept data belong to.
+func homes(dens []den.Den, left []den.Leftover) []den.Home {
+	seen := config.Remembered()
+	var out []den.Home
+	add := func(name, dir string, kept bool) {
+		h := den.Home{Name: name, Dir: dir, Kept: kept}
+		if k := seen[name]; k.Dir == dir {
+			h.DirID, h.Used = k.DirID, k.Used
+		}
+		out = append(out, h)
+	}
+	for _, d := range dens {
+		add(d.Name, d.Spec.Dir, false)
+	}
+	for _, l := range left {
+		add(l.Name, l.Dir, true)
+	}
+	return out
+}
+
+// home is the directory of one den.
+func home(name, dir string) den.Home {
+	return homes([]den.Den{{Name: name, Spec: den.Spec{Dir: dir}}}, nil)[0]
+}
+
+// claim is survey for commands that make or change the project's den. Until unlock,
+// no other stackden process does that: several agents in one project tend to run
+// `stackden up` at the same moment.
+func (a *app) claim(from string) (p project, unlock func(), err error) {
 	locked := ""
 	for {
-		if dens, err = den.List(a.ctx, a.engine); err != nil {
+		if p, err = a.survey(from); err != nil {
 			break
 		}
-		var ok bool
-		if d, ok = den.ForDir(dens, from); !ok {
-			dir = projectDir(from)
-			d, ok = den.ForDir(dens, dir)
-		}
-		if ok {
-			dir = d.Spec.Dir
-		}
-		if dir == locked {
-			return dens, d, dir, unlock, nil
+		if p.dir == locked {
+			return p, unlock, nil
 		}
 		if unlock != nil {
 			unlock()
 		}
 		// Look again with the lock: the den may be new, or gone.
-		if unlock, err = a.lock(dir); err != nil {
-			return nil, d, "", nil, err
+		if unlock, err = a.lock(p.dir); err != nil {
+			return p, nil, err
 		}
-		locked = dir
+		locked = p.dir
 	}
 	if unlock != nil {
 		unlock()
 	}
-	return nil, d, "", nil, err
+	return p, nil, err
+}
+
+// decide settles which den a project gets: the one it returns, or a new one, for
+// which it may complete o with the name of the data to use.
+func (a *app) decide(p project, o *newDen) (d den.Den, exists bool, err error) {
+	f := p.found
+	d, exists = den.ByName(p.dens, f.Name)
+	other := o.name != "" && o.name != f.Name
+	switch {
+	case f.Place == den.Replaced && other, f.Place == den.Moved && (other || o.from != ""):
+		exists = false // the den stays with its own directory
+	case f.Place == den.Replaced:
+		// Nobody can move back what was deleted. That leaves the project that is here now.
+		if !o.adopt && !(exists && a.deleted(d)) {
+			return d, false, replaced(f.Home)
+		}
+		o.name, o.adopt = f.Name, true
+	case f.Place == den.Moved:
+		note("the project was moved here from %s; its den %s comes along", f.Dir, f.Name)
+		o.name, o.adopt, exists = f.Name, true, false // the container has to be made again
+	case f.Kept && o.name == "":
+		if len(f.Rival) > 0 {
+			return d, false, problem{msg: fmt.Sprintf("there is kept data of several dens for this directory: %s", strings.Join(append(f.Rival, f.Name), ", ")),
+				try: "stackden up --name NAME"}
+		}
+		o.name = f.Name
+	}
+	if r, ok := gitinfo.Find(p.dir); ok && r.Broken {
+		if !exists {
+			return d, false, brokenLink(r)
+		}
+		note("warning: %v, so git does not work in the den\n  try: %s", brokenLink(r), brokenLink(r).try)
+	}
+	return d, exists, nil
+}
+
+// replaced is what to say when another directory is where the den's was.
+func replaced(h den.Home) problem {
+	return problem{msg: fmt.Sprintf("den %q belongs to another directory that was at %s before", h.Name, h.Dir),
+		try: "`stackden up --adopt` if this is the same project, for example cloned again, or `stackden up --name OTHER` for a new den"}
+}
+
+func brokenLink(r gitinfo.Repo) problem {
+	return problem{msg: fmt.Sprintf("this git worktree has lost its repository: %s is gone", r.CommonDir),
+		try: "git worktree repair " + quote(r.Dir) + ", run in the repository's new place"}
+}
+
+// deleted reports whether the directory that a running den has mounted does not
+// exist any more, not even under another path.
+func (a *app) deleted(d den.Den) bool {
+	var in api.Inside
+	return d.State == "running" && a.inspect(d, &in) == nil && in.DirGone
+}
+
+// revive starts the den of a project, or lets a running one follow what has changed
+// around it.
+func (a *app) revive(d den.Den, cfg config.Config) (den.Den, error) {
+	a.remember(d.Name, d.Spec, true)
+	r, _ := gitinfo.Find(d.Spec.Dir)
+	if d.BindsChanged() && !(r.Broken && d.State == "running") {
+		note("the directories that den %s needs have changed; making it again with the same data", d.Name)
+		if err := a.recreate(d, d.Spec, cfg); err != nil {
+			return d, err
+		}
+		var err error
+		if d, err = a.find(d.Name); err != nil {
+			return d, err
+		}
+	}
+	if d.State == "running" && a.stale(d) {
+		note("%s was replaced while den %s was running; restarting the den to pick up the new one", d.Spec.Dir, d.Name)
+		a.warnJobs(d)
+		if err := a.m.Stop(a.ctx, d); err != nil {
+			return d, err
+		}
+		d.State = "exited"
+	}
+	if d.State != "running" {
+		note("starting den %s", d.Name)
+	}
+	return d, a.m.Start(a.ctx, d)
 }
 
 // lock makes stackden processes that change the den of dir take turns.
@@ -191,9 +314,9 @@ func (a *app) lock(dir string) (unlock func(), err error) {
 	})
 }
 
-// replaced reports whether the project directory is no longer the one a running
-// den has mounted, for example after it was deleted and cloned again.
-func (a *app) replaced(d den.Den) bool {
+// stale reports whether the project directory is no longer the one a running den
+// has mounted, for example after it was deleted and cloned again.
+func (a *app) stale(d den.Den) bool {
 	var in api.Inside
 	return a.inspect(d, &in) == nil && in.DirID != "" && in.DirID != api.DirID(d.Spec.Dir)
 }
@@ -264,8 +387,9 @@ type newDen struct {
 	pause, adopt, gpu  bool
 }
 
-// create makes a den for dir. The caller has checked that there is none.
-func (a *app) create(dens []den.Den, dir string, cfg config.Config, o newDen) (den.Den, error) {
+// create makes the den of a project. The caller has checked that there is none.
+func (a *app) create(p project, cfg config.Config, o newDen) (den.Den, error) {
+	dir := p.dir
 	info, err := a.engine.Info(a.ctx)
 	if err != nil {
 		return den.Den{}, err
@@ -277,47 +401,42 @@ func (a *app) create(dens []den.Den, dir string, cfg config.Config, o newDen) (d
 		return den.Den{}, problem{msg: "refusing to create a den for " + dir + ", because the den could change everything in your home directory",
 			try: "cd into a project first"}
 	}
-	left, err := a.leftovers(dens)
+	repo, isRepo := gitinfo.Find(dir)
+	name, usual := o.name, usualName(dir, repo)
+	if name != "" {
+		if err := den.CheckName(name); err != nil {
+			return den.Den{}, problem{msg: err.Error(), code: exitUsage}
+		}
+	}
+	// Projects with the same folder name can come up at the same moment.
+	p, held, release, err := a.reserve(p, cmp.Or(name, usual), name != "" || o.adopt)
 	if err != nil {
 		return den.Den{}, err
 	}
-	repo, isRepo := gitinfo.Find(dir)
-	name := o.name
+	defer release()
 	if name == "" {
-		own, found, err := ownData(left, dir)
-		if err != nil {
-			return den.Den{}, err
-		}
-		gone := strays(dens, left)
-		moved, here := movedHere(gone, dir)
-		switch {
-		case found:
-			name = own.Name
-		case here && o.from == "":
-			note("the project was moved here from %s; its den %s comes along", moved.Dir, moved.Name)
-			name, o.adopt = moved.Name, true
-		case o.adopt:
-			name = usualName(dir, repo)
-		default:
-			name = freeName(dens, left, dir, repo)
-			if o.from == "" {
-				if err := checkMoved(gone, name, usualName(dir, repo)); err != nil {
-					return den.Den{}, err
-				}
-			}
+		name = usual
+		for n := 0; !o.adopt && (p.uses(name) || !held && name == usual); n++ {
+			name = den.UniqueName(usual, fmt.Sprint(dir, n))
 		}
 	}
-	if err := den.CheckName(name); err != nil {
-		return den.Den{}, problem{msg: err.Error(), code: exitUsage}
+	if o.name == "" && !o.adopt && o.from == "" {
+		if err := checkMoved(homes(p.dens, p.left), name, usual); err != nil {
+			return den.Den{}, err
+		}
 	}
 	// The data to use again, if any: from a removed den, or from one whose project
 	// has moved here.
-	data, reuse := keptData(left, name)
+	data, reuse := keptData(p.left, name)
 	kept := config.Remembered()[name]
-	old, taken := den.ByName(dens, name)
+	old, taken := den.ByName(p.dens, name)
 	if taken {
-		if !o.adopt || !missing(old.Spec.Dir) {
-			return den.Den{}, problem{msg: fmt.Sprintf("the name %q is taken by the den of %s", name, old.Spec.Dir), try: "stackden up --name OTHER"}
+		if away := home(name, old.Spec.Dir).Away(); !o.adopt || !away {
+			try := "stackden up --name OTHER"
+			if away {
+				try += ", or --adopt if you moved the project"
+			}
+			return den.Den{}, problem{msg: fmt.Sprintf("the name %q is taken by the den of %s", name, old.Spec.Dir), try: try}
 		}
 		data, reuse = den.Leftover{Name: name, Dir: old.Spec.Dir}, true
 		kept = config.Kept{Dir: old.Spec.Dir, Project: old.Spec.Project, Memory: old.Spec.Memory, GPU: old.Spec.GPU, Copied: kept.Copied}
@@ -332,7 +451,7 @@ func (a *app) create(dens []den.Den, dir string, cfg config.Config, o newDen) (d
 		return den.Den{}, problem{msg: fmt.Sprintf("den %q already has data, so nothing can be copied into it", name),
 			try: fmt.Sprintf("another --name, or `stackden rm --purge %s` to delete that data", name)}
 	}
-	if reuse && data.Dir != dir && !o.adopt {
+	if reuse && !o.adopt && (data.Dir != dir || home(name, dir).Away()) {
 		return den.Den{}, problem{msg: den.ErrOtherDir{Name: name, Dir: data.Dir}.Error(), try: "stackden up --name OTHER, or --adopt if you moved the project"}
 	}
 
@@ -347,13 +466,11 @@ func (a *app) create(dens []den.Den, dir string, cfg config.Config, o newDen) (d
 	warnDisk()
 	switch {
 	case o.from != "":
-		src, ok := den.ByName(dens, o.from)
+		src, ok := den.ByName(p.dens, o.from)
 		if !ok {
 			return den.Den{}, problem{msg: fmt.Sprintf("there is no den named %q", o.from), try: "stackden ls", code: exitNoDen}
 		}
-		if spec.Project, err = a.projectFor(dir, cfg, src.Name, src.Spec.Dir, src.Spec.Project); err != nil {
-			return den.Den{}, err
-		}
+		spec.Project = inheritName(dir, home(src.Name, src.Spec.Dir), src.Spec.Project)
 		if err := a.copyFrom(src, name, spec, o.pause); err != nil {
 			return den.Den{}, err
 		}
@@ -361,12 +478,10 @@ func (a *app) create(dens []den.Den, dir string, cfg config.Config, o newDen) (d
 	case reuse && kept.Dir == dir:
 		spec.Project = kept.Project
 	case reuse:
-		if spec.Project, err = a.projectFor(dir, cfg, name, data.Dir, kept.Project); err != nil {
-			return den.Den{}, err
-		}
-	case isRepo && repo.Worktree && cfg.Up == "" && config.DefaultProject(dir) == config.ProjectName(dir):
+		spec.Project = inheritName(dir, home(name, data.Dir), kept.Project)
+	case isRepo && repo.Worktree:
 		// Containers and volumes have the same names in every checkout.
-		if main := config.ProjectName(mainCheckout(dir)); main != config.ProjectName(dir) {
+		if main := config.StackName(dir, mainCheckout(dir)); main != config.StackName(dir, dir) {
 			spec.Project = main
 		}
 	}
@@ -379,7 +494,7 @@ func (a *app) create(dens []den.Den, dir string, cfg config.Config, o newDen) (d
 			return den.Den{}, err
 		}
 	}
-	a.remember(name, spec)
+	a.remember(name, spec, true)
 	a.setCopied(name, kept.Copied)
 	note("creating den %s", name)
 	_, err = a.m.Create(a.ctx, name, spec, reuse)
@@ -404,53 +519,29 @@ func (a *app) holdInterrupt() (release func()) {
 	return func() { stop(); a.ctx = outer }
 }
 
-// projectFor returns the COMPOSE_PROJECT_NAME with which the stack in dir finds the
-// volumes it had in the den called name, or "" when it needs none. The den was made
-// for the directory was, with set as its COMPOSE_PROJECT_NAME.
-func (a *app) projectFor(dir string, cfg config.Config, name, was, set string) (string, error) {
-	have, err := a.m.Stacks(a.ctx, name)
-	if err != nil {
-		return "", err
+// inheritName returns the Compose project name with which the stack in dir finds the
+// data that a stack made in the directory was, or "" if Compose picks it anyway. set
+// is the name that stack was given for the same reason.
+func inheritName(dir string, was den.Home, set string) string {
+	files := was.Dir
+	if was.Away() {
+		files = dir // the project has moved here
 	}
-	project, unclear := chooseProject(have, cmp.Or(set, config.ProjectName(was)), cmp.Or(config.DefaultProject(dir), config.ProjectName(dir)), cfg.Up != "" && set == "")
-	if unclear {
-		note("warning: the data belongs to several Compose projects: %s. If a service starts without its data, start it with: docker compose -p NAME", strings.Join(have.Projects, ", "))
+	name := cmp.Or(set, config.StackName(files, was.Dir))
+	if name == config.StackName(dir, dir) {
+		return ""
 	}
-	return project, nil
+	return name
 }
 
-// chooseProject picks the project name for a stack that comes with data. usual is
-// the name the data most likely has, now is the one Compose would use in the new
-// place, and several says that the project's own command may start several stacks,
-// which one name for all of them would mix up.
-func chooseProject(have api.Stacks, usual, now string, several bool) (project string, unclear bool) {
-	names := have.Projects
-	if !slices.Contains(names, usual) && slices.ContainsFunc(have.Volumes, func(v string) bool { return strings.HasPrefix(v, usual+"_") }) {
-		names = append(slices.Clone(names), usual) // its containers are gone after `docker compose down`
-	}
-	switch {
-	case len(names) == 1:
-		project = names[0]
-	case !slices.Contains(names, usual):
-		return "", false // all of them have names that do not depend on the directory
-	case several:
-		return "", usual != now
-	default:
-		project = usual
-	}
-	if project == now {
-		return "", false
-	}
-	return project, false
-}
-
-// remember saves what the next den on the same data needs to know.
-func (a *app) remember(name string, s den.Spec) {
+// remember saves what the next den on the same data needs to know. checked says that
+// the directory at that path is the den's own, not one that has taken its place.
+func (a *app) remember(name string, s den.Spec, checked bool) {
 	a.keep(name, func(k *config.Kept) {
-		k.Dir, k.Project, k.Memory, k.GPU, k.Used = s.Dir, s.Project, s.Memory, s.GPU, time.Now()
-		if id := api.DirID(s.Dir); id != "" {
-			k.DirID = id
+		if checked || k.Dir != s.Dir || k.DirID == "" {
+			k.DirID = api.LastingID(s.Dir)
 		}
+		k.Dir, k.Project, k.Memory, k.GPU, k.Used = s.Dir, s.Project, s.Memory, s.GPU, time.Now()
 	})
 }
 
@@ -473,7 +564,7 @@ func (a *app) leftovers(dens []den.Den) ([]den.Leftover, error) {
 	seen := config.Remembered()
 	for i := range left {
 		if k, ok := seen[left[i].Name]; ok {
-			left[i].Dir, left[i].DirID, left[i].Used = k.Dir, k.DirID, k.Used
+			left[i].Dir = k.Dir
 		}
 	}
 	return left, err
@@ -488,57 +579,20 @@ func keptData(left []den.Leftover, name string) (den.Leftover, bool) {
 	return den.Leftover{}, false
 }
 
-// ownData finds the data that was kept for dir, the last used one if there are
-// several.
-func ownData(left []den.Leftover, dir string) (own den.Leftover, found bool, err error) {
-	var names []string
-	for _, l := range left {
-		if l.Dir != dir {
-			continue
-		}
-		names = append(names, l.Name)
-		switch {
-		case !found || l.Used.After(own.Used):
-			own, found, err = l, true, nil
-		case l.Used.Equal(own.Used):
-			err = problem{msg: fmt.Sprintf("there is kept data of several dens for this directory: %s", strings.Join(names, ", ")),
-				try: "stackden up --name NAME"}
-		}
-	}
-	return own, found, err
-}
-
-// strays lists the dens and kept data whose directory is gone.
-func strays(dens []den.Den, left []den.Leftover) []den.Leftover {
-	seen := config.Remembered()
-	var out []den.Leftover
-	for _, d := range dens {
-		out = append(out, den.Leftover{Name: d.Name, Dir: d.Spec.Dir, DirID: seen[d.Name].DirID})
-	}
-	return slices.DeleteFunc(append(out, left...), func(l den.Leftover) bool { return !missing(l.Dir) })
-}
-
-// movedHere finds the den whose directory is now called dir.
-func movedHere(gone []den.Leftover, dir string) (den.Leftover, bool) {
-	id := api.DirID(dir)
-	i := slices.IndexFunc(gone, func(l den.Leftover) bool { return id != "" && l.DirID == id })
-	if i < 0 {
-		return den.Leftover{}, false
-	}
-	return gone[i], true
-}
-
 // checkMoved looks for dens that may belong to this project although its directory
 // is another one, for example after a move to another disk. The project would get a
 // new den, and its databases would seem to be lost.
-func checkMoved(gone []den.Leftover, name, usual string) error {
+func checkMoved(all []den.Home, name, usual string) error {
 	var names []string
-	for _, l := range gone {
-		if l.Name == usual {
-			return problem{msg: fmt.Sprintf("den %q belongs to %s, which no longer exists. If you moved the project, the den can move along with its databases", l.Name, l.Dir),
-				try: fmt.Sprintf("stackden up --name %s --adopt, or `stackden up --name OTHER` for a new den", l.Name)}
+	for _, h := range all {
+		if !h.Missing() {
+			continue
 		}
-		names = append(names, l.Name)
+		if h.Name == usual {
+			return problem{msg: fmt.Sprintf("den %q belongs to %s, which no longer exists. If you moved the project, the den can move along with its databases", h.Name, h.Dir),
+				try: fmt.Sprintf("stackden up --name %s --adopt, or `stackden up --name OTHER` for a new den", h.Name)}
+		}
+		names = append(names, h.Name)
 	}
 	if len(names) > 0 {
 		note("note: the directories of these dens are gone: %s. If this project had one of them, run: stackden rm %s, then stackden up --name OLDNAME --adopt", strings.Join(names, ", "), name)
@@ -546,19 +600,37 @@ func checkMoved(gone []den.Leftover, name, usual string) error {
 	return nil
 }
 
-// freeName makes the name of a new den from its directory.
-func freeName(dens []den.Den, left []den.Leftover, dir string, repo gitinfo.Repo) string {
-	taken := map[string]bool{}
-	for _, d := range dens {
-		taken[d.Name] = true
+// reserve keeps the name of a den from other stackden processes until release, and
+// looks at the dens again. If it does not wait, another process can hold the name.
+func (a *app) reserve(p project, name string, wait bool) (_ project, held bool, release func(), err error) {
+	ctx, cancel := context.WithCancel(a.ctx)
+	defer cancel()
+	if !wait {
+		cancel()
 	}
-	for _, l := range left {
-		taken[l.Name] = true
+	release, err = config.Lock(ctx, "name-"+name, func() {
+		if wait {
+			note("waiting for another stackden command that makes the den %s", name)
+		}
+	})
+	if err != nil {
+		if wait || a.ctx.Err() != nil {
+			return p, false, nil, err
+		}
+		return p, false, func() {}, nil
 	}
-	if usual := usualName(dir, repo); !taken[usual] {
-		return usual
+	now, err := a.survey(p.dir)
+	if err != nil {
+		release()
+		return p, false, nil, err
 	}
-	return den.UniqueName(usualName(dir, repo), dir)
+	p.dens, p.left = now.dens, now.left
+	return p, true, release, nil
+}
+
+// uses reports whether a den or kept data has this name.
+func (p project) uses(name string) bool {
+	return slices.ContainsFunc(homes(p.dens, p.left), func(h den.Home) bool { return h.Name == name })
 }
 
 // usualName is the name of a project's den unless another den has it. Worktree
@@ -608,6 +680,10 @@ func (a *app) copyFrom(src den.Den, name string, spec den.Spec, pause bool) (err
 			return problem{msg: fmt.Sprintf("den %q is running, and its databases can only be copied while it is stopped", src.Name),
 				try: fmt.Sprintf("stackden up --from %s --pause-source", src.Name), code: exitUsage}
 		}
+		if home(src.Name, src.Spec.Dir).Away() || src.BindsChanged() {
+			return problem{msg: fmt.Sprintf("den %q could not start again after the copy, because its project or the repository of its project was moved", src.Name),
+				try: "stackden up, in the place where the project of that den is now"}
+		}
 		if jobs := a.runningJobs(src); len(jobs) > 0 {
 			return problem{msg: fmt.Sprintf("den %q cannot be stopped now without cutting off its running jobs: %s", src.Name, strings.Join(jobs, ", ")),
 				try: fmt.Sprintf("stackden job wait %s --den %s", jobs[0], src.Name)}
@@ -618,10 +694,13 @@ func (a *app) copyFrom(src den.Den, name string, spec den.Spec, pause bool) (err
 		return err
 	}
 	defer a.holdInterrupt()()
-	ctx := a.ctx
+	ctx, copied := a.ctx, false
 	defer func() {
-		if err == nil && ctx.Err() != nil { // the copy was done, but is not wanted
-			err = errors.Join(errors.New("interrupted"), a.m.Purge(context.WithoutCancel(ctx), name))
+		if err == nil && ctx.Err() != nil {
+			err = errors.New("interrupted")
+		}
+		if err != nil && copied { // or the next attempt would find data and refuse
+			err = errors.Join(err, a.m.Purge(context.WithoutCancel(ctx), name))
 		}
 	}()
 	if running {
@@ -644,7 +723,9 @@ func (a *app) copyFrom(src den.Den, name string, spec den.Spec, pause bool) (err
 			return err
 		}
 	}
-	return a.m.CopyData(ctx, src, name, spec)
+	err = a.m.CopyData(ctx, src, name, spec)
+	copied = err == nil
+	return err
 }
 
 // runningContainers and startContainers bring a stack back after its den was
@@ -799,8 +880,9 @@ func (a *app) setup(d den.Den, cfg config.Config) error {
 	if len(cfg.Setup) == 0 {
 		return nil
 	}
-	args := append([]string{"exec", "--workdir", d.Spec.Dir, d.ID, "stackden", "_setup", cfg.Hash, "dev"}, cfg.Setup...)
-	return a.quietly("the setup commands of "+config.FileName, a.docker(args...))
+	id := runID()
+	args := append([]string{"exec", "--workdir", d.Spec.Dir, d.ID, "stackden", "_run", id, "stackden", "_setup", cfg.Hash, "dev"}, cfg.Setup...)
+	return a.quietly("the setup commands of "+config.FileName, d, id, a.docker(args...))
 }
 
 // stack brings the project's containers up.
@@ -822,7 +904,8 @@ func (a *app) stack(d den.Den, cfg config.Config) error {
 		a.seed(d)
 	}
 	note("running: %s", cmd)
-	if err := a.quietly("`"+cmd+"`", a.docker(execArgs(d, d.Spec.Dir, nil, nil, []string{"bash", "-c", cmd})...)); err != nil {
+	id := runID()
+	if err := a.quietly("`"+cmd+"`", d, id, a.docker(execArgs(d, d.Spec.Dir, nil, nil, []string{"stackden", "_run", id, "bash", "-c", cmd})...)); err != nil {
 		return err
 	}
 	if copied {
@@ -834,16 +917,25 @@ func (a *app) stack(d den.Den, cfg config.Config) error {
 	return nil
 }
 
-// quietly shows live output to people. Agents and scripts pay for every line, so
-// they only get the end of the output, and only when the command fails.
-func (a *app) quietly(what string, cmd *exec.Cmd) error {
+// quietly runs one step of `up`; see supervise for id. People see the output live.
+// Agents and scripts pay for every line, so they only get the end of it, and only
+// when the command fails.
+func (a *app) quietly(what string, d den.Den, id string, cmd *exec.Cmd) error {
+	if a.ctx.Err() != nil {
+		return errors.New("interrupted")
+	}
 	var tail bytes.Buffer
 	if isTerminal(os.Stderr) {
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	} else {
 		cmd.Stdout, cmd.Stderr = &tail, &tail
 	}
-	err := a.wait(cmd)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	sig, err := a.supervise(d, id, cmd, false)
+	if sig != 0 {
+		note("interrupted")
+		return exitStatus(128 + int(sig)) // also if the command ended well: the rest of `up` is not wanted
+	}
 	if err == nil {
 		return nil
 	}
@@ -904,7 +996,16 @@ func isTerminal(f *os.File) bool {
 }
 
 // interactive reports whether there is a person who can answer questions.
-func interactive() bool { return isTerminal(os.Stdin) && isTerminal(os.Stderr) }
+func interactive() bool {
+	return isTerminal(os.Stdin) && isTerminal(os.Stderr) && foreground(os.Stdin)
+}
+
+// foreground reports whether this process may read from a terminal. The kernel stops
+// background processes that try, such as those started with & or by timeout.
+func foreground(terminal *os.File) bool {
+	owner, err := unix.IoctlGetInt(int(terminal.Fd()), unix.TIOCGPGRP)
+	return err != nil || owner == unix.Getpgrp()
+}
 
 func confirm(question string) bool {
 	fmt.Fprintf(os.Stderr, "%s [y/N] ", question)

@@ -3,6 +3,7 @@
 package gitinfo
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ type Repo struct {
 	GitDir    string // this checkout's own git directory
 	CommonDir string // git directory shared by all worktrees
 	Worktree  bool   // true for a linked worktree
+	Broken    bool   // a linked worktree whose repository is not where it says
 }
 
 // At returns the checkout whose root is exactly dir.
@@ -40,6 +42,10 @@ func At(dir string) (Repo, bool) {
 	if common, err := os.ReadFile(filepath.Join(r.GitDir, "commondir")); err == nil {
 		r.CommonDir = absFrom(r.GitDir, strings.TrimSpace(string(common)))
 		r.Worktree = true
+	} else if parent := filepath.Dir(r.GitDir); errors.Is(err, os.ErrNotExist) && filepath.Base(parent) == "worktrees" {
+		// The repository was moved and `git worktree repair` has not been run.
+		r.CommonDir = filepath.Dir(parent)
+		r.Worktree, r.Broken = true, true
 	}
 	return r, true
 }

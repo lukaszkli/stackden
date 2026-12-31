@@ -30,8 +30,8 @@ The copied images contain the code of the source's branch. The first `stackden u
 `docker compose up -d --build`; what did not change comes from the build cache. If your `stackden.toml` has its own `up`
 command, stackden runs that one as it is and reminds you.
 
-The database volumes keep their names. For that, stackden sets `COMPOSE_PROJECT_NAME` in the new den when Compose would
-choose another name there.
+The database volumes keep their names, although Compose would name them after the new directory. [How it
+works](how-it-works.md#data) explains how.
 
 `--from` only works for a new den. To replace the data of an existing one, delete it first with
 `stackden rm --purge shop-login`.
@@ -68,6 +68,9 @@ git worktree remove ../shop-login
 ```
 
 Without `--purge` the databases stay, and `stackden ls` keeps listing them.
+
+If you rename the main repository, run `git worktree repair PATH...` in it, as git needs that anyway. The next `stackden up`
+in each worktree adapts its den.
 
 Run `git worktree` commands on the host. A den only sees its own worktree, so `git worktree list` in there calls all
 others "prunable", and `git worktree prune` would make git forget them.

@@ -199,11 +199,6 @@ func internal(version, name string, args []string) int {
 		err = dash.Run(version)
 	case name == "_copy":
 		err = inside.Copy("/src", "/dst")
-	case name == "_stacks":
-		var s api.Stacks
-		if s, err = inside.Stacks("/src"); err == nil {
-			err = json.NewEncoder(os.Stdout).Encode(s)
-		}
 	case name == "_setup" && len(args) > 2:
 		err = inside.Setup(args[0], args[1], args[2:])
 	case name == "_state":
@@ -349,46 +344,72 @@ func workingDir() (string, error) {
 // find returns the den with the given name, or the den of the current directory
 // when the name is empty.
 func (a *app) find(name string) (den.Den, error) {
-	dens, err := den.List(a.ctx, a.engine)
-	if err != nil {
-		return den.Den{}, err
-	}
-	if name != "" {
-		if d, ok := den.ByName(dens, name); ok {
-			return d, nil
+	d, _, err := a.search(name)
+	return d, err
+}
+
+// findOwn is find for commands that work with the project's files or delete the den.
+// A den that was made for another directory at the same path is not meant then,
+// unless it is named.
+func (a *app) findOwn(name string) (den.Den, error) {
+	d, place, err := a.search(name)
+	if err == nil && place == den.Replaced {
+		p := replaced(home(d.Name, d.Spec.Dir))
+		if a.deleted(d) {
+			p = problem{msg: fmt.Sprintf("den %q still has the directory that was deleted here", d.Name), try: "stackden up"}
 		}
-		return den.Den{}, problem{msg: fmt.Sprintf("there is no den named %q", name), try: "stackden ls", code: exitNoDen}
+		return d, p
+	}
+	return d, err
+}
+
+func (a *app) search(name string) (den.Den, den.Place, error) {
+	if name != "" {
+		dens, err := den.List(a.ctx, a.engine)
+		if err != nil {
+			return den.Den{}, den.Nowhere, err
+		}
+		if d, ok := den.ByName(dens, name); ok {
+			return d, den.AtHome, nil
+		}
+		return den.Den{}, den.Nowhere, problem{msg: fmt.Sprintf("there is no den named %q", name), try: "stackden ls", code: exitNoDen}
 	}
 	wd, err := workingDir()
 	if err != nil {
-		return den.Den{}, err
+		return den.Den{}, den.Nowhere, err
 	}
-	if d, ok := den.ForDir(dens, wd); ok {
-		return d, nil
+	p, err := a.survey(wd)
+	if err != nil {
+		return den.Den{}, den.Nowhere, err
 	}
-	return den.Den{}, a.noDen(dens, wd)
+	if d, ok := den.ByName(p.dens, p.found.Name); ok && p.found.Place != den.Moved {
+		return d, p.found.Place, nil
+	}
+	return den.Den{}, den.Nowhere, noDen(p, wd)
 }
 
-func (a *app) noDen(dens []den.Den, dir string) error {
-	p := problem{msg: "no den for " + dir, try: "stackden up", code: exitNoDen}
-	if left, err := a.leftovers(dens); err == nil {
-		if l, ok := movedHere(strays(dens, left), projectDir(dir)); ok {
-			p.msg = fmt.Sprintf("this project was moved here from %s, and its den %q has not moved along yet", l.Dir, l.Name)
-			return p
+func noDen(p project, dir string) error {
+	e := problem{msg: "no den for " + dir, try: "stackden up", code: exitNoDen}
+	r, _ := gitinfo.Find(dir)
+	switch d, ok := mainDen(p.dens, dir); {
+	case p.found.Place == den.Moved:
+		e.msg = fmt.Sprintf("this project was moved here from %s, and its den %q has not moved along yet", p.found.Dir, p.found.Name)
+	case r.Broken:
+		b := brokenLink(r)
+		b.code = exitNoDen
+		return b
+	case r.Worktree:
+		e.msg = "this git worktree has no den of its own yet"
+		if ok {
+			e.try = fmt.Sprintf("stackden up, or `stackden up --from %s` to start with a copy of its databases", d.Name)
 		}
 	}
-	if r, ok := gitinfo.Find(dir); ok && r.Worktree {
-		p.msg = "this git worktree has no den of its own yet"
-		if d, ok := mainDen(dens, dir); ok {
-			p.try = fmt.Sprintf("stackden up, or `stackden up --from %s` to start with a copy of its databases", d.Name)
-		}
-	}
-	return p
+	return e
 }
 
-// running is find for commands that need the den to be up.
+// running is findOwn for commands that need the den to be up.
 func (a *app) running(name string) (den.Den, error) {
-	d, err := a.find(name)
+	d, err := a.findOwn(name)
 	if err != nil {
 		return d, err
 	}
@@ -429,7 +450,7 @@ func projectDir(dir string) string {
 		root = r.Dir
 	}
 	for d := dir; ; d = filepath.Dir(d) {
-		if _, err := os.Stat(filepath.Join(d, config.FileName)); err == nil || config.ComposeFile(d) != "" {
+		if hasProjectFile(d) {
 			return d
 		}
 		if d == root || root == "" || d == filepath.Dir(d) {
@@ -440,6 +461,17 @@ func projectDir(dir string) string {
 		return root
 	}
 	return dir
+}
+
+func hasProjectFile(dir string) bool {
+	return config.ComposeFile(dir) != "" || !missing(filepath.Join(dir, config.FileName))
+}
+
+// isProject reports whether dir itself looks like a project and not like one of its
+// folders.
+func isProject(dir string) bool {
+	_, repo := gitinfo.At(dir)
+	return repo || hasProjectFile(dir)
 }
 
 func printJSON(v any) error {

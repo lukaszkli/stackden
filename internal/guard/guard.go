@@ -4,10 +4,14 @@
 package guard
 
 import (
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/lukaszkli/stackden/internal/config"
 )
 
 // Hit is a compose command that targets the host's daemon.
@@ -43,7 +47,8 @@ func find(command, cwd string, depth int) []Hit {
 	return w.hits
 }
 
-// walker follows the commands in order and keeps track of `cd` and `export`.
+// walker follows the commands in order and keeps track of the directory and of
+// exported variables.
 type walker struct {
 	scope
 	depth int
@@ -52,9 +57,10 @@ type walker struct {
 
 // scope is what a subshell inherits but cannot change for others.
 type scope struct {
-	dir string // empty when it is no longer known
-	env bool   // the script exports variables
-	off bool   // the user says which daemon to use
+	dir   string   // empty when it is no longer known
+	stack []string // directories that popd returns to
+	env   bool     // the script exports variables
+	off   bool     // the user says which daemon to use
 }
 
 // chooses lists the variables that say where a command goes.
@@ -150,6 +156,26 @@ func (w *walker) argv(args []string, known int) (how wrapping) {
 	switch filepath.Base(args[0]) {
 	case "cd":
 		w.chdir(args, known)
+	case "pushd":
+		here := w.dir
+		if last := len(w.stack) - 1; len(args) == 1 && last >= 0 { // swaps the two
+			w.dir, w.stack = w.stack[last], w.stack[:last]
+		} else {
+			w.chdir(args, known)
+		}
+		w.stack = append(slices.Clip(w.stack), here)
+	case "popd":
+		w.dir = ""
+		if last := len(w.stack) - 1; len(args) == 1 && last >= 0 {
+			w.dir, w.stack = w.stack[last], w.stack[:last]
+		}
+	case "source", ".":
+		w.env = true
+	case "set":
+		for i, a := range args {
+			exports := strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "a")
+			w.env = w.env || exports || a == "allexport" && args[i-1] == "-o"
+		}
 	case "bash", "sh", "zsh":
 		if script, ok := inlineScript(args, known); ok {
 			w.hits = append(w.hits, find(script, w.dir, w.depth+1)...)
@@ -167,7 +193,9 @@ func (w *walker) argv(args []string, known int) (how wrapping) {
 
 func (w *walker) chdir(args []string, known int) {
 	switch {
-	case len(args) == 1 || known < len(args) || strings.HasPrefix(args[1], "-") || strings.HasPrefix(args[1], "~"):
+	case len(args) == 1:
+		w.dir, _ = os.UserHomeDir()
+	case known < len(args) || strings.HasPrefix(args[1], "-") || strings.HasPrefix(args[1], "+"):
 		w.dir = ""
 	case filepath.IsAbs(args[1]):
 		w.dir = filepath.Clean(args[1])
@@ -176,19 +204,13 @@ func (w *walker) chdir(args []string, known int) {
 	}
 }
 
-// valueFlags of `docker compose` that come before the subcommand.
-var valueFlags = map[string]bool{
-	"-f": true, "--file": true, "-p": true, "--project-name": true, "--profile": true, "--env-file": true,
-	"--project-directory": true, "--progress": true, "--ansi": true, "--parallel": true,
-}
-
 // compose handles a Compose command. Its name takes up the first words of full.
 func (w *walker) compose(full []string, name, known int) {
 	dir, rest := w.dir, full[name:known]
 	for len(rest) > 0 && strings.HasPrefix(rest[0], "-") {
 		flag, value, inline := strings.Cut(rest[0], "=")
 		skip := 1
-		if valueFlags[flag] && !inline {
+		if config.ComposeValueFlags[flag] && !inline {
 			if len(rest) < 2 {
 				return
 			}
@@ -329,10 +351,18 @@ func literals(words []*syntax.Word) (args []string, known int) {
 
 func literal(w *syntax.Word) (string, bool) {
 	var b strings.Builder
-	for _, p := range w.Parts {
+	for i, p := range w.Parts {
 		switch p := p.(type) {
 		case *syntax.Lit:
-			b.WriteString(unescape(p.Value))
+			text := p.Value
+			if rest, ok := strings.CutPrefix(text, "~"); ok && i == 0 {
+				home, err := os.UserHomeDir()
+				if err != nil || rest != "" && rest[0] != '/' || rest == "" && len(w.Parts) > 1 {
+					return "", false // for example ~somebody
+				}
+				text = home + rest
+			}
+			b.WriteString(unescape(text))
 		case *syntax.SglQuoted:
 			if p.Dollar {
 				return "", false

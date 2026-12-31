@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/lukaszkli/stackden/internal/api"
 	"github.com/lukaszkli/stackden/internal/engine"
@@ -19,6 +20,8 @@ import (
 func Look(ctx context.Context, e *engine.Client) (api.Inside, error) {
 	in := api.Inside{Services: []api.Service{}, Processes: []api.Process{}, Jobs: Jobs(), Memory: memory(),
 		DirID: api.DirID(os.Getenv(api.EnvDir))}
+	var st syscall.Stat_t
+	in.DirGone = syscall.Stat(os.Getenv(api.EnvDir), &st) != nil || st.Nlink == 0
 	if r, ok := gitinfo.Find(os.Getenv(api.EnvDir)); ok {
 		in.Branch = r.Branch()
 	}
@@ -55,6 +58,9 @@ func service(c engine.Container) api.Service {
 	}
 	seen := map[int]bool{}
 	for _, p := range c.Ports {
+		if c.State != "running" && c.State != "paused" {
+			break // after a crash, Docker still lists the ports of dead containers
+		}
 		if p.PublicPort != 0 && p.Type == "tcp" && !seen[p.PublicPort] {
 			seen[p.PublicPort] = true
 			s.Ports = append(s.Ports, api.Port{Port: p.PublicPort, Target: p.PrivatePort})

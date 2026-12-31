@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,13 +11,13 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/lukaszkli/stackden/internal/api"
 	"github.com/lukaszkli/stackden/internal/den"
+	"github.com/lukaszkli/stackden/internal/engine"
 	"github.com/lukaszkli/stackden/internal/inside"
 )
 
@@ -78,7 +77,8 @@ func replaceProcess(argv, env []string) error {
 	}
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
-		return err
+		note("stackden: %v", err)
+		return exitStatus(127)
 	}
 	return syscall.Exec(path, argv, os.Environ())
 }
@@ -105,11 +105,14 @@ func (a *app) attach(d den.Den, stdin *os.File, env, argv []string) error {
 	if err != nil {
 		return err
 	}
+	fromTerminal := stdin != nil && isTerminal(stdin)
+	if fromTerminal && !foreground(stdin) {
+		stdin, fromTerminal = nil, false
+	}
 	var opts []string
 	if stdin != nil {
 		opts = append(opts, "--interactive")
 	}
-	fromTerminal := stdin != nil && isTerminal(stdin)
 	tty := fromTerminal && isTerminal(os.Stdout)
 	if tty {
 		opts = append(opts, "--tty")
@@ -119,78 +122,124 @@ func (a *app) attach(d den.Den, stdin *os.File, env, argv []string) error {
 			}
 		}
 	}
-	id := strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + strconv.Itoa(os.Getpid())
+	id := runID()
 	cmd := a.docker(execArgs(d, wd, opts, env, append([]string{"stackden", "_run", id}, argv...))...)
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if !fromTerminal {
-		// Keeps Ctrl-C away from the docker client, which would leave at once. It must
-		// stay in our group to read from a terminal, or the kernel stops it.
+	if !fromTerminal && !isTerminal(os.Stdout) {
+		// Keeps Ctrl-C away from the docker client, which would leave at once. With a
+		// terminal it stays in our group: it could not read from it otherwise, and
+		// Ctrl-Z would stop us but not its output.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
-	sig := make(chan os.Signal, 2)
+	sig, err := a.supervise(d, id, cmd, tty)
+	if sig != 0 && signalOf(err) != 0 {
+		return exitStatus(128 + int(sig)) // the client did not live to report the exit code
+	}
+	return exitCode(err)
+}
+
+// runID names a command for `stackden _run` in a den.
+func runID() string {
+	return strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + strconv.Itoa(os.Getpid())
+}
+
+// supervise runs cmd, a docker client that has started a command in the den through
+// `stackden _run ID`. Docker leaves such a command running when its client goes away,
+// so a signal is passed on separately. The first one asks the command to end, the
+// second one forces it. supervise returns the first, or 0. tty says that Docker passes
+// on Ctrl-C itself.
+func (a *app) supervise(d den.Den, id string, cmd *exec.Cmd, tty bool) (first syscall.Signal, err error) {
+	sig := make(chan os.Signal, 4)
 	heed(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sig)
 	if err := cmd.Start(); err != nil {
-		return err
+		return 0, err
 	}
-	done := make(chan struct{})
-	go func() { err = cmd.Wait(); close(done) }()
-	// Docker leaves a command running when its client goes away, so it is ended
-	// separately. With a full terminal, Docker passes Ctrl-C along itself.
-	var ending sync.WaitGroup
-	var once sync.Once
-	end := func(s os.Signal) {
-		if tty && s == syscall.SIGINT {
-			return
+	ended := make(chan error, 1)
+	go func() { ended <- cmd.Wait() }()
+
+	names := map[os.Signal]string{syscall.SIGINT: "INT", syscall.SIGTERM: "TERM", syscall.SIGHUP: "HUP"}
+	sent, sending := make(chan struct{}), 0
+	send := func(name string) {
+		sending++
+		go func() {
+			kill := a.docker("exec", d.ID, "stackden", "_kill", id, name)
+			kill.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			_ = kill.Run()
+			sent <- struct{}{}
+		}()
+	}
+	var slow, late <-chan time.Time
+	forced, givenUp := false, false
+	heard := func(s os.Signal) {
+		switch {
+		case tty && s == syscall.SIGINT:
+		case first == 0:
+			first = s.(syscall.Signal)
+			send(names[s])
+			if isTerminal(os.Stderr) {
+				slow = time.After(3 * time.Second)
+			}
+		case !forced:
+			forced = true
+			send("KILL")
+		default: // the den does not answer
+			givenUp = true
+			_ = cmd.Process.Kill()
 		}
-		once.Do(func() {
-			ending.Go(func() {
-				name := map[os.Signal]string{syscall.SIGINT: "INT", syscall.SIGHUP: "HUP"}[s]
-				kill := a.docker("exec", d.ID, "stackden", "_kill", id, cmp.Or(name, "TERM"))
-				kill.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-				if kill.Run() == nil {
-					select {
-					case <-done:
-					case <-time.After(2 * time.Second):
-					}
-				}
-				_ = cmd.Process.Kill() // does nothing when the client has ended
-			})
-		})
 	}
-	for {
+	for running := true; running || sending > 0 && !givenUp; {
 		select {
 		case s := <-sig:
-			end(s)
-		case <-done:
+			heard(s)
+		case <-slow:
+			note("waiting for the command to end; Ctrl-C again forces it")
+		case <-sent:
+			if sending--; sending == 0 && running {
+				late = time.After(2 * time.Second)
+			}
+		case <-late:
+			_ = cmd.Process.Kill()
+		case err = <-ended:
+			running = false
 			select { // the client may have been faster than we are
 			case s := <-sig:
-				end(s)
+				heard(s)
 			default:
 			}
 			// Killed by a signal, the client says nothing about the command. That is how
 			// `stackden exec CMD | head` ends.
-			if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-				end(syscall.SIGTERM)
+			if signalOf(err) != 0 && first == 0 {
+				send("PIPE")
 			}
-			ending.Wait()
-			return exitCode(err)
 		}
 	}
+	return first, err
 }
 
 func exitCode(err error) error {
+	if s := signalOf(err); s != 0 {
+		return exitStatus(128 + int(s))
+	}
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) {
 		return err
 	}
-	if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		return exitStatus(128 + int(ws.Signal()))
-	}
 	return exitStatus(ee.ExitCode())
+}
+
+// signalOf returns the signal that ended a command, or 0.
+func signalOf(err error) syscall.Signal {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return ws.Signal()
+		}
+	}
+	return 0
 }
 
 func (a *app) shell(args []string) error {
@@ -272,7 +321,11 @@ func (a *app) wait(cmd *exec.Cmd) error {
 		return err
 	}
 	defer context.AfterFunc(a.ctx, func() { _ = cmd.Process.Signal(syscall.SIGTERM) })()
-	return cmd.Wait()
+	err := cmd.Wait()
+	if a.ctx.Err() != nil {
+		return exitStatus(128 + int(syscall.SIGTERM)) // however the command took it
+	}
+	return err
 }
 
 const jobHelp = `Run long commands in the background of a den. They keep running when your
@@ -349,7 +402,30 @@ func (a *app) job(args []string) error {
 		}
 		return printJobs(jobs, asJSON)
 	}
-	return a.attach(d, nil, nil, append([]string{"stackden", "_job"}, send...))
+	before, _, err := a.engine.State(a.ctx, d.ID)
+	if err != nil {
+		return err
+	}
+	err = a.attach(d, nil, nil, append([]string{"stackden", "_job"}, send...))
+	if err == exitStatus(137) && (verb == "wait" || verb == "logs") && a.wentDown(d, before) {
+		note("stackden: job %q was cut off when the den stopped; its log is kept", send[1])
+		return exitStatus(inside.JobUnknown)
+	}
+	return err
+}
+
+// wentDown reports whether a den has stopped or restarted since before. Docker ends
+// a command with 137 then, which can also be the command's own exit code. The state of
+// the den follows a moment later.
+func (a *app) wentDown(d den.Den, before engine.State) bool {
+	for range 10 {
+		now, _, err := a.engine.State(a.ctx, d.ID)
+		if err != nil || now.StartedAt != before.StartedAt || !now.Running || now.Status != "running" {
+			return a.ctx.Err() == nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false
 }
 
 // jobs lists the jobs of a running den.

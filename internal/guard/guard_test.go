@@ -10,6 +10,8 @@ func TestFindSeesVariables(t *testing.T) {
 		"FOO=1 docker compose up": true, "docker compose up": false, "FOO=1 bash -c 'docker compose up'": true, "FOO=1; docker compose up": false,
 		"env FOO=1 docker compose up": true, "sudo FOO=1 docker compose up": true, "env -i docker compose up": false,
 		"export FOO=1; docker compose up": true, "FOO=1; export FOO && bash -c 'docker compose up'": true, "(export FOO=1); docker compose up": false,
+		"set -a; . ./dev.env; set +a; docker compose up": true, "source x && docker compose up": true, "set -o allexport; docker compose up": true,
+		"set -eu -o pipefail; docker compose up": false, "set -- a; docker compose up": false,
 	} {
 		if hits := Find(command, "/x"); len(hits) != 1 || hits[0].Env != want {
 			t.Errorf("%s: %+v", command, hits)
@@ -40,6 +42,7 @@ func TestFindSeesHowItWasTyped(t *testing.T) {
 
 func TestFind(t *testing.T) {
 	const cwd = "/home/me/shop"
+	t.Setenv("HOME", "/home/me")
 	tests := []struct {
 		command string
 		want    string // "dir: command", joined with " | "; empty means nothing found
@@ -54,6 +57,16 @@ func TestFind(t *testing.T) {
 		{"cd api && docker compose up -d", cwd + "/api: docker compose up -d"},
 		{"(cd api; docker compose up); docker compose down", cwd + "/api: docker compose up | " + cwd + ": docker compose down"},
 		{"cd /srv/other && docker compose up", "/srv/other: docker compose up"},
+		{"cd ~/other && docker compose up", "/home/me/other: docker compose up"},
+		{"cd && docker compose up", "/home/me: docker compose up"},
+		{"cd '~/x' && docker compose up", cwd + "/~/x: docker compose up"},
+		{"docker compose -f ~/other/compose.yaml up", "/home/me/other: docker compose -f /home/me/other/compose.yaml up"},
+		{"docker compose --project-directory ~/other up", "/home/me/other: docker compose --project-directory /home/me/other up"},
+		{"docker compose -f ~somebody/compose.yaml up; cd ~somebody; docker compose up", ""},
+		{"pushd /srv/a && docker compose up; popd; docker compose down", "/srv/a: docker compose up | " + cwd + ": docker compose down"},
+		{"pushd /a; pushd b; pushd; docker compose up; popd; docker compose ps", "/a: docker compose up | /a/b: docker compose ps"},
+		{"popd; docker compose up", ""},
+		{"pushd +1; docker compose up", ""},
 		{"bash -lc 'cd api && docker compose up'", cwd + "/api: docker compose up"},
 		{`bash -c "docker compose exec db psql -c \"select 1\""`, cwd + `: docker compose exec db psql -c select 1`},
 		{"docker compose -f infra/compose.yml up", cwd + "/infra: docker compose -f infra/compose.yml up"},

@@ -3,6 +3,7 @@ package dash
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -192,6 +193,68 @@ func TestForwarder(t *testing.T) {
 	l.Close()
 	if p = look(nil, "a"); !p[0].Original || p[0].Busy != "" {
 		t.Errorf("port is free again: %+v", p)
+	}
+}
+
+// TestPortComesBack covers a service that restarts between two looks at its den, and
+// a program that stops listening while it serves a connection.
+func TestPortComesBack(t *testing.T) {
+	f, port := newTestForwarder(t), 23000 // not a random one, see grace
+	for !free(port) || !free(port+1) {
+		port++
+	}
+	ends := map[string]endpoint{"a": {"127.0.0.1", "x"}, "b": {"127.0.0.1", "x"}}
+	none := api.Den{Name: "a", State: "running"}
+	f.use("a")
+	f.sync([]api.Den{oneDen("a", port), oneDen("b", port+1)}, ends, nil)
+	fixed := f.saved.Ports["a"][strconv.Itoa(port)]
+	open := func(port int) bool {
+		c, err := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			c.Close()
+		}
+		return err == nil
+	}
+
+	f.sync([]api.Den{none, oneDen("b", port+1)}, ends, nil)
+	if !open(port) || !open(fixed) {
+		t.Error("the ports of a service that restarts were closed at once")
+	}
+	mine, theirs := net.Pipe()
+	defer mine.Close()
+	f.mu.Lock()
+	f.open[fixed].conns[theirs] = struct{}{}
+	for _, l := range f.open {
+		if !l.unused.IsZero() {
+			l.unused = l.unused.Add(-grace)
+		}
+	}
+	f.mu.Unlock()
+	f.sync([]api.Den{none, oneDen("b", port+1)}, ends, nil)
+	if open(port) || open(fixed) {
+		t.Error("a port without a service stays open")
+	}
+	_ = mine.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, err := mine.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("the connection was closed: %v", err)
+	}
+	f.sync([]api.Den{oneDen("a", port), oneDen("b", port+1)}, ends, nil)
+	if _, kept := f.open[fixed].conns[theirs]; !open(port) || !open(fixed) || !kept {
+		t.Error("the port did not come back")
+	}
+
+	// Another den gets the original ports. It has no such port, but a must lose it.
+	f.use("b")
+	f.sync([]api.Den{oneDen("a", port), oneDen("b", port+1)}, ends, nil)
+	if open(port) || !open(fixed) {
+		t.Error("the old owner keeps an original port")
+	}
+	f.sync([]api.Den{none}, map[string]endpoint{}, nil)
+	if _ = mine.SetReadDeadline(time.Now().Add(time.Second)); len(f.open) != 0 {
+		t.Error("a den that stopped still has open ports")
+	}
+	if _, err := mine.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("a connection outlives its den: %v", err)
 	}
 }
 

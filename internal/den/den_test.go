@@ -8,6 +8,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lukaszkli/stackden/internal/api"
 )
 
 func TestSlug(t *testing.T) {
@@ -49,13 +52,28 @@ func checkout(t *testing.T) (main, linked string) {
 	return main, linked
 }
 
-func TestForDir(t *testing.T) {
-	main, linked := checkout(t)
-	dens := []Den{{Name: "shop", Spec: Spec{Dir: main}}}
-	if d, ok := ForDir(dens, filepath.Join(main, "deploy")); !ok || d.Name != "shop" {
-		t.Error("a subdirectory belongs to the den of the project")
+func mkdir(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := ForDir(dens, main+"-2"); ok {
+	return dir
+}
+
+func rename(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocate(t *testing.T) {
+	main, linked := checkout(t)
+	homes := []Home{{Name: "shop", Dir: main}}
+	if f := Locate(homes, filepath.Join(main, "deploy")); f.Name != "shop" || f.At != main || f.Place != AtHome {
+		t.Errorf("a subdirectory belongs to the den of the project: %+v", f)
+	}
+	if f := Locate(homes, main+"-2"); f.Place != Nowhere {
 		t.Error("a directory with the same prefix is another project")
 	}
 	// Agents often keep worktrees inside the main checkout.
@@ -64,9 +82,95 @@ func TestForDir(t *testing.T) {
 		t.Fatalf("%s", out)
 	}
 	for _, dir := range []string{linked, nested} {
-		if d, ok := ForDir(dens, dir); ok {
-			t.Errorf("worktree %s must not use den %s of the main checkout", dir, d.Name)
+		if f := Locate(homes, dir); f.Place != Nowhere {
+			t.Errorf("worktree %s must not use den %s of the main checkout", dir, f.Name)
 		}
+	}
+	// The worktree does not find its repository any more, but still is not part of it.
+	rename(t, main, main+"-now")
+	nested = filepath.Join(main+"-now", ".claude", "worktrees", "x")
+	if f := Locate([]Home{{Name: "shop", Dir: main + "-now"}}, nested); f.Place != Nowhere {
+		t.Errorf("a worktree with a broken link uses den %s", f.Name)
+	}
+	if got := mounts(nested); !slices.Equal(got, []string{nested}) {
+		t.Errorf("mounts of a worktree with a broken link: %v", got)
+	}
+}
+
+// TestLocateByIdentity moves projects around. A den follows its directory, whatever
+// is at the old path.
+func TestLocateByIdentity(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	shop, next, old := mkdir(t, filepath.Join(root, "shop")), mkdir(t, filepath.Join(root, "next")), filepath.Join(root, "old")
+	if api.LastingID(shop) == "" {
+		t.Skip("this file system does not know when a directory was made")
+	}
+	homes := []Home{{Name: "shop", Dir: shop, DirID: api.LastingID(shop)}, {Name: "next", Dir: next, DirID: api.LastingID(next)}}
+	check := func(when, dir, name string, place Place) {
+		t.Helper()
+		if f := Locate(homes, dir); f.Name != name || f.Place != place {
+			t.Errorf("%s: %s has den %q, %v; want %q, %v", when, filepath.Base(dir), f.Name, f.Place, name, place)
+		}
+	}
+	check("at first", shop, "shop", AtHome)
+	rename(t, shop, old)
+	check("after a move", old, "shop", Moved)
+	check("from a folder", mkdir(t, filepath.Join(old, "src", "api")), "shop", Moved)
+	mkdir(t, filepath.Join(shop, ".idea"))
+	check("with something else at the old path", old, "shop", Moved)
+	check("something else at the old path", shop, "shop", Replaced)
+	if err := os.RemoveAll(shop); err != nil {
+		t.Fatal(err)
+	}
+	rename(t, next, shop)
+	check("after a swap", shop, "next", Moved)
+	check("after a swap", old, "shop", Moved)
+
+	// The den of the project wins over that of the directory it was moved into.
+	outer := mkdir(t, filepath.Join(root, "outer"))
+	homes = append(homes, Home{Name: "outer", Dir: outer, DirID: api.LastingID(outer)})
+	rename(t, old, filepath.Join(outer, "shop"))
+	check("moved into another project", filepath.Join(outer, "shop"), "shop", Moved)
+	check("moved into another project", outer, "outer", AtHome)
+
+	// Inode numbers are used again.
+	for range 20 {
+		dir := filepath.Join(root, "short")
+		mkdir(t, dir)
+		homes = []Home{{Name: "short", Dir: filepath.Join(root, "gone"), DirID: api.LastingID(dir)}}
+		os.Remove(dir)
+		check("made again", mkdir(t, dir), "", Nowhere)
+		os.Remove(dir)
+	}
+}
+
+func TestLocateKeptData(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	early, late := Home{Name: "early", Dir: dir, Kept: true, Used: now.Add(-time.Hour)}, Home{Name: "late", Dir: dir, Kept: true, Used: now}
+	if f := Locate([]Home{late, early}, dir); f.Name != "late" || len(f.Rival) != 0 {
+		t.Errorf("not the data used last: %+v", f)
+	}
+	early.Used = now
+	if f := Locate([]Home{late, early}, dir); len(f.Rival) != 1 {
+		t.Errorf("it is not known which one was used last: %+v", f)
+	}
+	if f := Locate([]Home{late, {Name: "den", Dir: dir}, early}, dir); f.Name != "den" || len(f.Rival) != 0 {
+		t.Errorf("a den goes before kept data: %+v", f)
+	}
+}
+
+func TestBindsChanged(t *testing.T) {
+	main, linked := checkout(t)
+	d := Den{Spec: Spec{Dir: linked}, Binds: []string{wslLibs, filepath.Join(main, ".git"), linked}}
+	if d.BindsChanged() {
+		t.Error("nothing has changed yet")
+	}
+	rename(t, main, main+"-now")
+	if out, err := exec.Command("git", "-C", main+"-now", "worktree", "repair", linked).CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	if !d.BindsChanged() {
+		t.Error("the repository of the worktree was moved")
 	}
 }
 
@@ -135,7 +239,7 @@ func TestCreateArgs(t *testing.T) {
 	if !strings.HasPrefix(labels, "stackden.spec={") || !strings.Contains(labels, "s3cret") || strings.Count(labels, "\n") != 1 {
 		t.Errorf("label file: %q", labels)
 	}
-	for _, want := range []string{"--name stackden-shop", "--memory 8g --memory-swap 8g", "STACKDEN_UID=1001", "COMPOSE_PROJECT_NAME=p",
+	for _, want := range []string{"--name stackden-shop", "--memory 8g --memory-swap 8g", "STACKDEN_UID=1001", "STACKDEN_PROJECT=p",
 		"--restart unless-stopped", "--cgroupns private", "--stop-timeout 75", "--ulimit core=1:1", "stackden-shop-data:/var/lib/docker"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing %q in %s", want, joined)

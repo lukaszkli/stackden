@@ -17,7 +17,7 @@ Nothing is written to your projects.
 | `SessionStart`, `SubagentStart` | Tells the agent the den's name, the state of its services and their current URLs. Silent in projects without a den. |
 | `PreToolUse` on Bash | Stops `docker compose` commands that would start a second, empty stack on the host, and says how to run it in the den. |
 
-The check reads the shell command, including `cd`, `sudo` and `bash -c`. If it cannot tell what a command does, it lets it
+The check reads the shell command, including `cd`, `pushd`, `sudo` and `bash -c`. If it cannot tell what a command does, it lets it
 pass. It only acts in projects that have a den, or in worktrees whose main checkout has one. To run Compose on the host on
 purpose, put `STACKDEN_GUARD=off` in front of the command.
 

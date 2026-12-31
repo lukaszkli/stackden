@@ -11,7 +11,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/lukaszkli/stackden/internal/api"
 	"github.com/lukaszkli/stackden/internal/den"
@@ -59,63 +58,123 @@ func TestNames(t *testing.T) {
 	main, linked := worktree(t)
 	repo, _ := gitinfo.Find(linked)
 	mainRepo, _ := gitinfo.Find(main)
-	if got := freeName(nil, nil, main, mainRepo); got != "shop" {
+	if got := usualName(main, mainRepo); got != "shop" {
 		t.Errorf("main checkout: %q", got)
 	}
-	if got := freeName(nil, nil, linked, repo); got != "shop-login" {
+	if got := usualName(linked, repo); got != "shop-login" {
 		t.Errorf("worktree: %q", got)
 	}
+}
+
+// TestDecide covers which den `stackden up` picks and when it asks.
+func TestDecide(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	dens := []den.Den{{Name: "shop"}}
-	if got := freeName(dens, nil, "/elsewhere/shop", gitinfo.Repo{}); got == "shop" || !strings.HasPrefix(got, "shop-") {
-		t.Errorf("taken name: %q", got)
+	at := func(place den.Place, kept bool, rival ...string) project {
+		p := project{dir: t.TempDir(), found: den.Found{Home: den.Home{Name: "shop", Dir: "/x/shop", Kept: kept}, Place: place, Rival: rival}}
+		if !kept {
+			p.dens = dens
+		}
+		return p
+	}
+	for _, c := range []struct {
+		name   string
+		p      project
+		o      newDen
+		exists bool
+		as     string // the name for create
+		try    string // instead of a decision
+	}{
+		{"new project", project{dir: t.TempDir(), dens: dens}, newDen{}, false, "", ""},
+		{"at home", at(den.AtHome, false), newDen{}, true, "", ""},
+		{"kept data", at(den.AtHome, true), newDen{}, false, "shop", ""},
+		{"kept data, but a new den is wanted", at(den.AtHome, true), newDen{name: "other"}, false, "other", ""},
+		{"kept data of two dens", at(den.AtHome, true, "b"), newDen{}, false, "", "--name NAME"},
+		{"kept data of two dens, one named", at(den.AtHome, true, "b"), newDen{name: "b"}, false, "b", ""},
+		{"moved", at(den.Moved, false), newDen{}, false, "shop", ""},
+		{"moved, but a copy is wanted", at(den.Moved, false), newDen{from: "x"}, false, "", ""},
+		{"another directory", at(den.Replaced, false), newDen{}, false, "", "stackden up --adopt"},
+		{"another directory, named", at(den.Replaced, false), newDen{name: "shop"}, false, "", "stackden up --adopt"},
+		{"another directory, adopted", at(den.Replaced, false), newDen{adopt: true}, true, "shop", ""},
+		{"another directory, new den", at(den.Replaced, false), newDen{name: "other"}, false, "other", ""},
+		{"another directory with kept data", at(den.Replaced, true), newDen{}, false, "", "stackden up --adopt"},
+	} {
+		_, exists, err := (&app{}).decide(c.p, &c.o)
+		var p problem
+		errors.As(err, &p)
+		if (c.try == "") != (err == nil) || !strings.Contains(p.try, c.try) {
+			t.Errorf("%s: %v (%s)", c.name, err, p.try)
+		} else if err == nil && (exists != c.exists || c.o.name != c.as) {
+			t.Errorf("%s: exists %v, name %q", c.name, exists, c.o.name)
+		}
 	}
 }
 
-func TestOwnData(t *testing.T) {
-	now := time.Now()
-	left := []den.Leftover{{Name: "a-mistake", Dir: "/x/shop", Used: now.Add(-time.Hour)}, {Name: "custom", Dir: "/x/shop", Used: now}, {Name: "blog", Dir: "/x/blog"}}
-	if own, found, err := ownData(left, "/x/shop"); err != nil || !found || own.Name != "custom" {
-		t.Errorf("not the data used last: %+v, %v", own, err)
+func TestBrokenWorktree(t *testing.T) {
+	main, linked := worktree(t)
+	if err := os.Rename(main, main+"-now"); err != nil {
+		t.Fatal(err)
 	}
-	if _, found, err := ownData(left, "/x/other"); err != nil || found {
-		t.Error("found data of another directory")
+	var p problem
+	if _, _, err := (&app{}).decide(project{dir: linked}, &newDen{}); !errors.As(err, &p) || !strings.Contains(p.try, "git worktree repair "+linked) {
+		t.Errorf("up: %v", err)
 	}
-	left[0].Used = now
-	if _, _, err := ownData(left, "/x/shop"); err == nil || !strings.Contains(err.Error(), "a-mistake, custom") {
-		t.Errorf("it is not known which one was used last: %v", err)
+	if err := noDen(project{dir: linked}, linked); !errors.As(err, &p) || !strings.Contains(p.try, "git worktree repair "+linked) || p.code != exitNoDen {
+		t.Errorf("other commands: %v", err)
 	}
 }
 
-func TestMovedHere(t *testing.T) {
+// TestRemember checks that the identity of a den's directory is not lost to a
+// directory that takes its place.
+func TestRemember(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := t.TempDir()
 	old, now := filepath.Join(root, "shop"), filepath.Join(root, "store")
 	put(t, filepath.Join(old, "compose.yaml"), "services: {}")
-	d := den.Den{Name: "shop", State: "running", Spec: den.Spec{Dir: old}}
-	(&app{}).remember(d.Name, d.Spec)
-	if got := strays([]den.Den{d}, nil); len(got) != 0 {
-		t.Errorf("nothing has moved yet: %v", got)
+	id := api.LastingID(old)
+	if id == "" {
+		t.Skip("this file system does not know when a directory was made")
 	}
+	a, s := &app{}, den.Spec{Dir: old}
+	a.remember("shop", s, false)
 	if err := os.Rename(old, now); err != nil {
 		t.Fatal(err)
 	}
-	gone := strays([]den.Den{d}, nil)
-	if l, ok := movedHere(gone, now); !ok || l.Name != "shop" {
-		t.Errorf("a renamed directory was not recognised: %v", gone)
+	put(t, filepath.Join(old, "compose.yaml"), "services: {}")
+	a.remember("shop", s, false)
+	if got := home("shop", old); got.DirID != id || !got.Away() {
+		t.Errorf("after rm in the new directory: %+v", got)
 	}
-	if msg := objection([]den.Den{d}, gone, guard.Hit{Dir: now, Cwd: now, Args: []string{"docker", "compose", "up"}, Name: "docker compose"}); !strings.Contains(msg, "was moved") {
-		t.Errorf("guard in a moved project: %q", msg)
-	}
-	// File systems use the inode of a deleted directory again.
-	if err := os.RemoveAll(now); err != nil {
-		t.Fatal(err)
-	}
-	for range 20 {
-		other := t.TempDir()
-		if _, ok := movedHere(gone, other); ok {
-			t.Fatal("a new directory was taken for the old one")
+	d := []den.Den{{Name: "shop", State: "running", Spec: s}}
+	for dir, want := range map[string]string{now: "was moved", old: "was made for another directory"} {
+		if msg := objection(d, guard.Hit{Dir: dir, Cwd: dir, Name: "docker compose"}); !strings.Contains(msg, want) || !strings.Contains(msg, "stackden up "+dir) {
+			t.Errorf("guard in %s: %q", dir, msg)
 		}
-		os.RemoveAll(other)
+	}
+	a.remember("shop", s, true)
+	if got := home("shop", old); got.DirID == id || got.Away() {
+		t.Errorf("after the new directory was accepted: %+v", got)
+	}
+}
+
+func TestInheritName(t *testing.T) {
+	root := t.TempDir()
+	shop, login, layout := filepath.Join(root, "shop"), filepath.Join(root, "login"), filepath.Join(root, "layout")
+	put(t, filepath.Join(shop, "compose.yaml"), "services: {}")
+	put(t, filepath.Join(login, "compose.yaml"), "services: {}")
+	put(t, filepath.Join(layout, ".env"), "COMPOSE_FILE=docker/compose.yaml")
+	put(t, filepath.Join(layout, "docker", "compose.yaml"), "services: {}")
+	for _, c := range []struct{ name, dir, was, set, want string }{
+		{"a copy", login, shop, "", "shop"},
+		{"a copy of a copy", login, shop, "first", "first"},
+		{"moved", login, filepath.Join(root, "gone"), "", "gone"},
+		{"moved back", login, filepath.Join(root, "gone"), "login", ""},
+		{"the compose file is in a folder", layout, filepath.Join(root, "gone"), "", ""},
+		{"the source has it in a folder", login, layout, "", "docker"},
+	} {
+		if got := inheritName(c.dir, den.Home{Dir: c.was}, c.set); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 
@@ -186,17 +245,17 @@ func TestObjection(t *testing.T) {
 	main, linked := worktree(t)
 	dens := []den.Den{{Name: "shop", State: "running", Spec: den.Spec{Dir: main}}}
 	up := []string{"docker", "compose", "up", "-d"}
-	if msg := objection(dens, nil, guard.Hit{Dir: main, Cwd: main, Args: up, Name: "docker compose"}); !strings.Contains(msg, `"stackden exec docker compose" in place of "docker compose"`) || strings.Contains(msg, "-e NAME") || strings.Contains(msg, "outside") || strings.Contains(msg, "sudo") {
+	if msg := objection(dens, guard.Hit{Dir: main, Cwd: main, Args: up, Name: "docker compose"}); !strings.Contains(msg, `"stackden exec docker compose" in place of "docker compose"`) || strings.Contains(msg, "-e NAME") || strings.Contains(msg, "outside") || strings.Contains(msg, "sudo") {
 		t.Errorf("project with a den: %q", msg)
 	}
-	if msg := objection(dens, nil, guard.Hit{Dir: main, Cwd: main, Args: []string{"docker-compose", "up"}, Name: "docker-compose", Env: true, Sudo: true}); !strings.Contains(msg, `without sudo and with "stackden exec docker compose" in place of "docker-compose"`) || !strings.Contains(msg, "-e NAME=VALUE") {
+	if msg := objection(dens, guard.Hit{Dir: main, Cwd: main, Args: []string{"docker-compose", "up"}, Name: "docker-compose", Env: true, Sudo: true}); !strings.Contains(msg, `without sudo and with "stackden exec docker compose" in place of "docker-compose"`) || !strings.Contains(msg, "-e NAME=VALUE") {
 		t.Errorf("old command with a variable: %q", msg)
 	}
-	if msg := objection(dens, nil, guard.Hit{Dir: linked, Cwd: linked, Args: up}); !strings.Contains(msg, "no den yet") || strings.Contains(msg, "outside") {
+	if msg := objection(dens, guard.Hit{Dir: linked, Cwd: linked, Args: up}); !strings.Contains(msg, "no den yet") || strings.Contains(msg, "outside") {
 		t.Errorf("worktree without a den: %q", msg)
 	}
 	for _, cwd := range []string{"", filepath.Dir(main), linked} {
-		if msg := objection(dens, nil, guard.Hit{Dir: main, Cwd: cwd, Args: up}); !strings.Contains(msg, ": cd "+main+"\n") {
+		if msg := objection(dens, guard.Hit{Dir: main, Cwd: cwd, Args: up}); !strings.Contains(msg, ": cd "+main+"\n") {
 			t.Errorf("from %q: %q", cwd, msg)
 		}
 	}
@@ -204,10 +263,10 @@ func TestObjection(t *testing.T) {
 	put(t, filepath.Join(main, "api", "compose.yaml"), "services: {}")
 	put(t, filepath.Join(linked, "api", "compose.yaml"), "services: {}")
 	api := []den.Den{{Name: "api", State: "running", Spec: den.Spec{Dir: filepath.Join(main, "api")}}}
-	if msg := objection(api, nil, guard.Hit{Dir: filepath.Join(linked, "api"), Cwd: filepath.Join(linked, "api"), Args: up}); !strings.Contains(msg, "no den yet") {
+	if msg := objection(api, guard.Hit{Dir: filepath.Join(linked, "api"), Cwd: filepath.Join(linked, "api"), Args: up}); !strings.Contains(msg, "no den yet") {
 		t.Errorf("subfolder of a worktree: %q", msg)
 	}
-	if msg := objection(dens, nil, guard.Hit{Dir: t.TempDir(), Args: up}); msg != "" {
+	if msg := objection(dens, guard.Hit{Dir: t.TempDir(), Args: up}); msg != "" {
 		t.Errorf("a project without stackden must be left alone: %q", msg)
 	}
 }
@@ -234,6 +293,7 @@ func TestHints(t *testing.T) {
 		{"crashed elsewhere", view{away: true, Den: api.Den{Name: "shop", Dir: "/x", State: "running", Inside: down("Exited (3) 1 minute ago")}}, "stackden logs --den shop web"},
 		{"no stack yet", view{Den: api.Den{Dir: project, State: "running"}}, "Bring the stack up: stackden up"},
 		{"no compose file", view{Den: api.Den{Dir: t.TempDir(), State: "running"}}, "docker compose -f FILE up -d"},
+		{"stopped, directory replaced", view{replaced: true, Den: api.Den{Dir: project, State: "stopped"}}, "was made for another one"},
 		{"replaced directory", view{Den: api.Den{Dir: project, State: "running", Inside: api.Inside{DirID: "1:1"}}}, "was replaced"},
 		{"shutdown", view{Den: api.Den{State: "stopping"}}, "shutting down"},
 		{"no dashboard", view{Den: api.Den{State: "running", Inside: api.Inside{Services: []api.Service{web}}}}, "stackden dash"},
@@ -257,46 +317,17 @@ func TestCheckMoved(t *testing.T) {
 	gone := filepath.Join(here, "old", "shop")
 	for _, c := range []struct {
 		name string
-		dens []den.Den
-		left []den.Leftover
+		home den.Home
 		stop bool
 	}{
-		{"den of a directory that is gone", []den.Den{{Name: "shop", Spec: den.Spec{Dir: gone}}}, nil, true},
-		{"its kept data", nil, []den.Leftover{{Name: "shop", Dir: gone}}, true},
-		{"another project that exists", []den.Den{{Name: "shop", Spec: den.Spec{Dir: here}}}, nil, false},
-		{"another name", []den.Den{{Name: "blog", Spec: den.Spec{Dir: gone}}}, nil, false},
+		{"den or kept data of a directory that is gone", den.Home{Name: "shop", Dir: gone}, true},
+		{"another project that exists", den.Home{Name: "shop", Dir: here}, false},
+		{"another name", den.Home{Name: "blog", Dir: gone}, false},
 	} {
-		err := checkMoved(strays(c.dens, c.left), "shop-1234", "shop")
+		err := checkMoved([]den.Home{c.home}, "shop-1234", "shop")
 		var p problem
 		if c.stop != (errors.As(err, &p) && strings.Contains(p.try, "--name shop --adopt")) {
 			t.Errorf("%s: %v", c.name, err)
-		}
-	}
-}
-
-func TestChooseProject(t *testing.T) {
-	for _, c := range []struct {
-		name       string
-		have       api.Stacks
-		usual, now string
-		several    bool
-		want       string
-		unclear    bool
-	}{
-		{"copy for a worktree", api.Stacks{Projects: []string{"shop"}}, "shop", "login", false, "shop", false},
-		{"same name in both places", api.Stacks{Projects: []string{"shop"}}, "shop", "shop", false, "", false},
-		{"compose file in a folder", api.Stacks{Projects: []string{"docker"}}, "shop", "docker", false, "", false},
-		{"compose file that only the up command knows", api.Stacks{Projects: []string{"docker"}}, "shop", "login", true, "docker", false},
-		{".env of the new place has another name", api.Stacks{Projects: []string{"shop"}}, "shop", "mine", false, "shop", false},
-		{"stack is down", api.Stacks{Volumes: []string{"shop_db"}}, "shop", "login", false, "shop", false},
-		{"stack is down, something else is not", api.Stacks{Projects: []string{"tools"}, Volumes: []string{"shop_db"}}, "shop", "login", false, "shop", false},
-		{"nothing there", api.Stacks{}, "shop", "login", false, "", false},
-		{"a second stack started by hand", api.Stacks{Projects: []string{"tools", "shop"}}, "shop", "login", false, "shop", false},
-		{"two stacks named after folders", api.Stacks{Projects: []string{"front", "back"}}, "shop", "login", true, "", false},
-		{"two stacks, one named after the project", api.Stacks{Projects: []string{"shop", "back"}}, "shop", "login", true, "", true},
-	} {
-		if got, unclear := chooseProject(c.have, c.usual, c.now, c.several); got != c.want || unclear != c.unclear {
-			t.Errorf("%s: %q, %v", c.name, got, unclear)
 		}
 	}
 }

@@ -24,10 +24,16 @@ visible, even if the home directory is a git repository itself. The user inside 
 ## Data
 
 Each den has two volumes: `stackden-NAME-data` for its Docker daemon (images, containers, databases) and
-`stackden-NAME-home` for logins, caches and shell history. Removing or upgrading a den replaces only the container. The
-volumes carry the project's path in a label. stackden refuses to attach them to another directory unless you say `--adopt` or
-the directory is the same one under a new path. Compose names database volumes after its project, which usually has the name
-of the directory. When a den's data comes to another directory, stackden looks up the project name in the data and keeps it.
+`stackden-NAME-home` for logins, caches and shell history. Removing or upgrading a den replaces only the container.
+
+A den belongs to a directory, not to a path. stackden notes the directory's inode number and the time it was made. If you
+rename the project, its den comes along, and another project that you put at the old path does not get its databases. Where
+the file system does not record that time, as on Windows drives in WSL, stackden goes by the path.
+
+Compose names database volumes after its project, which usually has the name of the directory. A copy or a renamed project
+is in another directory and still has to find its volumes. In such a den, `docker compose` gets the earlier project name,
+but only for the stack of the project directory. A second stack in a subfolder and commands with `-p` keep their own names.
+`stackden exec printenv STACKDEN_PROJECT` shows the name, if there is one.
 
 An upgrade sets the old container aside until the new one works, and brings it back if it does not. Commands that change
 the same den wait for each other.
@@ -37,7 +43,10 @@ the same den wait for each other.
 Docker publishes ports when a container is created, but the ports of a stack are only known later. That is why
 stackden does not publish anything on the den. The dashboard asks each den every two seconds which ports are open, listens
 on `127.0.0.1` and `::1`, and passes connections on. Services that only listen on localhost inside the den are reachable,
-too. UDP is not forwarded.
+too. When a service goes away, its port stays open for ten more seconds, so a restart does not cost it its address.
+
+UDP is not forwarded. Neither are ports from 32768 up, unless a container publishes them: Linux uses these numbers for
+outgoing connections.
 
 ## Network
 

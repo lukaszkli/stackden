@@ -5,6 +5,7 @@ package api
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -24,9 +25,10 @@ const (
 	Dashboard  = "stackden-dash"
 	InsidePort = 7717 // the den's own API, on the stackden network
 
-	EnvName  = "STACKDEN_NAME"
-	EnvDir   = "STACKDEN_DIR"
-	EnvToken = "STACKDEN_TOKEN"
+	EnvName    = "STACKDEN_NAME"
+	EnvDir     = "STACKDEN_DIR"
+	EnvToken   = "STACKDEN_TOKEN"
+	EnvProject = "STACKDEN_PROJECT" // see inside.Compose
 
 	// ReadyLine is what the den prints once its Docker daemon is usable.
 	ReadyLine = "den ready"
@@ -77,7 +79,8 @@ type Inside struct {
 	Jobs      []Job     `json:"jobs"`
 	Memory    int64     `json:"memory"` // bytes in use, page cache excluded
 	Branch    string    `json:"branch,omitempty"`
-	DirID     string    `json:"dir_id,omitempty"` // see DirID
+	DirID     string    `json:"dir_id,omitempty"`   // see DirID
+	DirGone   bool      `json:"dir_gone,omitempty"` // the directory was deleted, not just moved
 }
 
 // Clone copies the parts the dashboard fills in.
@@ -92,8 +95,7 @@ func (i Inside) Clone() Inside {
 
 // DirID identifies a directory itself rather than its path. A running den keeps
 // the directory it was started with, also when another one takes its place, and a
-// directory that is moved keeps its id. Inode numbers are used again, so the time
-// of birth is part of it where the file system knows one.
+// directory that is moved keeps its id.
 func DirID(dir string) string {
 	var st unix.Statx_t
 	if unix.Statx(unix.AT_FDCWD, dir, 0, unix.STATX_INO|unix.STATX_BTIME, &st) != nil {
@@ -105,10 +107,14 @@ func DirID(dir string) string {
 	return fmt.Sprintf("%d@%d.%09d", st.Ino, st.Btime.Sec, st.Btime.Nsec)
 }
 
-// Stacks is what the data of a den says about the Compose stacks in it.
-type Stacks struct {
-	Projects []string `json:"projects"` // of its containers
-	Volumes  []string `json:"volumes"`
+// LastingID is the DirID if it can still be trusted much later. Inode numbers are
+// used again and devices get other numbers when the machine starts, so that takes a
+// file system which knows when a directory was made. Otherwise it is empty.
+func LastingID(dir string) string {
+	if id := DirID(dir); strings.Contains(id, "@") {
+		return id
+	}
+	return ""
 }
 
 // Den is one den as shown to people and agents.

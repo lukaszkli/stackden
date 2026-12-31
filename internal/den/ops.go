@@ -2,7 +2,6 @@ package den
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -242,40 +241,6 @@ func (m *Manager) create(ctx context.Context, args []string, stdin string, env .
 	return output(cmd)
 }
 
-// helper runs this image for a short task and returns what it printed. ready is
-// called when the container exists but does not run yet.
-func (m *Manager) helper(ctx context.Context, args []string, ready func() error) (string, error) {
-	id, err := m.create(ctx, append([]string{"create", "--rm", "--pull=never", "--network", "none"}, args...), "")
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = m.Engine.Remove(context.WithoutCancel(ctx), id) }()
-	if err := ready(); err != nil {
-		return "", err
-	}
-	out, err := m.docker(ctx, false, "start", "--attach", id)
-	if ctx.Err() != nil {
-		err = errors.New("interrupted")
-	}
-	return out, err
-}
-
-// Stacks reads which Compose stacks a den has, whether it runs, is stopped or is
-// removed.
-func (m *Manager) Stacks(ctx context.Context, name string) (s api.Stacks, err error) {
-	if err := m.EnsureImage(ctx); err != nil {
-		return s, err
-	}
-	out, err := m.helper(ctx, []string{"--volume", DataVolume(name) + ":/src:ro", m.Image(), "_stacks"}, func() error { return nil })
-	if err == nil {
-		err = json.Unmarshal([]byte(out), &s)
-	}
-	if err != nil {
-		err = fmt.Errorf("cannot read the data of den %q: %w", name, err)
-	}
-	return s, err
-}
-
 // WaitReady waits until the den's Docker daemon answers.
 func (m *Manager) WaitReady(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -484,12 +449,21 @@ func (m *Manager) CopyData(ctx context.Context, src Den, name string, s Spec) er
 	m.Log("copying the data of %s to %s", src.Name, name)
 	// Docker's layer metadata lives in trusted.* attributes, which cp can only
 	// see and keep with CAP_SYS_ADMIN.
-	// The source is looked at again, because it can have been started from the
-	// dashboard. As soon as the copy container exists, it cannot, see notCopying.
-	_, err := m.helper(ctx, []string{"--name", copier(name), "--label", api.LabelCopying + "=" + src.Name, "--cap-add", "SYS_ADMIN",
-		"--volume", DataVolume(src.Name) + ":/src:ro", "--volume", DataVolume(name) + ":/dst", m.Image(), "_copy"}, stopped)
+	id, err := m.create(ctx, []string{"create", "--rm", "--pull=never", "--network", "none",
+		"--name", copier(name), "--label", api.LabelCopying + "=" + src.Name, "--cap-add", "SYS_ADMIN",
+		"--volume", DataVolume(src.Name) + ":/src:ro", "--volume", DataVolume(name) + ":/dst", m.Image(), "_copy"}, "")
 	if err == nil {
-		return nil
+		// The source can have been started from the dashboard. From now on it cannot,
+		// see notCopying.
+		if err = stopped(); err == nil {
+			_, err = m.docker(ctx, false, "start", "--attach", id)
+		}
+		if err == nil {
+			return nil
+		}
+	}
+	if ctx.Err() != nil {
+		err = errors.New("interrupted")
 	}
 	if perr := m.Purge(context.WithoutCancel(ctx), name); perr != nil {
 		err = errors.Join(err, perr)

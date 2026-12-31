@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -208,9 +209,7 @@ func (a *app) hook(args []string) error {
 	if err != nil || json.Unmarshal(raw, &in) != nil || a.engine == nil || len(args) != 1 {
 		return nil
 	}
-	if real, err := filepath.EvalSymlinks(in.Cwd); err == nil {
-		in.Cwd = real
-	}
+	in.Cwd = realPath(in.Cwd)
 	switch args[0] {
 	case "context":
 		text := a.contextFor(in.Cwd)
@@ -231,9 +230,9 @@ func (a *app) hook(args []string) error {
 		if err != nil {
 			return nil
 		}
-		gone := strays(dens, nil)
 		for _, h := range hits {
-			if msg := objection(dens, gone, h); msg != "" {
+			h.Dir, h.Cwd = realPath(h.Dir), realPath(h.Cwd)
+			if msg := objection(dens, h); msg != "" {
 				fmt.Fprintln(os.Stderr, msg)
 				return exitStatus(2) // tells the agent's harness to block the command
 			}
@@ -242,33 +241,45 @@ func (a *app) hook(args []string) error {
 	return nil
 }
 
+// realPath follows symbolic links as far as the path exists.
+func realPath(p string) string {
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return p
+}
+
 // objection explains why a Compose command should not run on the host, or
 // returns "" when it may.
-func objection(dens []den.Den, gone []den.Leftover, h guard.Hit) string {
-	name, first, project := "", "", projectDir(h.Dir)
-	if d, ok := den.ForDir(dens, h.Dir); ok {
-		name, project = d.Name, d.Spec.Dir
-		if d.State != "running" {
-			first = "\nThe den is stopped. Start it first: stackden up"
+func objection(dens []den.Den, h guard.Hit) string {
+	f := den.Locate(homes(dens, nil), h.Dir)
+	name, first, project := f.Name, "", f.At
+	if f.Place == den.Nowhere {
+		project = projectDir(h.Dir)
+		d, ok := mainDen(dens, h.Dir)
+		if !ok {
+			return ""
 		}
-	} else if l, ok := movedHere(gone, project); ok {
-		name = l.Name
-		first = "\nThe project was moved, and its den has to move along first: stackden up"
-	} else if d, ok := mainDen(dens, h.Dir); ok {
-		name = d.Name
-		first = "\nThis worktree has no den yet. Create one first: stackden up"
-	} else {
-		return ""
+		name, first = d.Name, "This worktree has no den yet. Create one first"
+	} else if d, _ := den.ByName(dens, name); f.Place == den.Moved {
+		first = "The project was moved, and its den has to move along first"
+	} else if f.Place == den.Replaced {
+		first = "The den was made for another directory that was here before. This tells what to do about it"
+	} else if d.State != "running" {
+		first = "The den is stopped. Start it first"
+	}
+	if first != "" {
+		first = "\n" + first + ": stackden up " + quote(project)
 	}
 	if h.Cwd == "" || projectOf(dens, h.Cwd) != project {
-		first = "\nYou are outside of the project. Go there first, and adapt relative paths such as the one after -f: cd " + quote(project) + first
+		first += "\nYou are outside of the project. Go there first, and adapt relative paths such as the one after -f: cd " + quote(project)
 	}
 	how, rest := "", "Leave the rest as it is."
 	if h.Sudo {
 		how = "without sudo and "
 	}
 	if h.Env {
-		rest += "\nVariables set on the command line do not reach the den. Pass them like this: stackden exec -e NAME=VALUE docker compose"
+		rest += "\nVariables that the command line sets or loads do not reach the den. Pass them like this: stackden exec -e NAME=VALUE docker compose"
 	}
 	// The command is not repeated here: without its quotes it could do something else.
 	return fmt.Sprintf(`Blocked by stackden: this project's stack runs in a den (%s), not on the host's Docker.
@@ -279,10 +290,7 @@ If the user really wants it on the host, put STACKDEN_GUARD=off in front of the 
 
 // projectOf is the project directory that commands typed in dir are about.
 func projectOf(dens []den.Den, dir string) string {
-	if d, ok := den.ForDir(dens, dir); ok {
-		return d.Spec.Dir
-	}
-	return projectDir(dir)
+	return cmp.Or(den.Locate(homes(dens, nil), dir).At, projectDir(dir))
 }
 
 // mainDen finds the den that the main checkout has for the same directory of a
@@ -291,7 +299,7 @@ func mainDen(dens []den.Den, dir string) (den.Den, bool) {
 	if r, ok := gitinfo.Find(dir); !ok || !r.Worktree {
 		return den.Den{}, false
 	}
-	return den.ForDir(dens, mainCheckout(dir))
+	return den.ByName(dens, den.Locate(homes(dens, nil), mainCheckout(dir)).Name)
 }
 
 // contextFor describes the den of a directory to an agent that starts working
@@ -305,16 +313,21 @@ func (a *app) contextFor(dir string) string {
 	if err != nil {
 		return ""
 	}
-	d, ok := den.ForDir(dens, dir)
-	if !ok {
-		if l, ok := movedHere(strays(dens, nil), projectDir(dir)); ok {
-			return fmt.Sprintf("This project uses stackden: its Docker stack runs in a private Docker daemon called a den. The project was moved here from %s, and its den %q has not moved along yet. Run `stackden up` to take it along with its databases. Do not run docker compose on the host.", l.Dir, l.Name)
-		}
+	f := den.Locate(homes(dens, nil), dir)
+	const about = "This project uses stackden: its Docker stack runs in a private Docker daemon called a den. "
+	const not = " Do not run docker compose on the host."
+	switch f.Place {
+	case den.Nowhere:
 		if m, ok := mainDen(dens, dir); ok {
-			return fmt.Sprintf("This project uses stackden: its Docker stack runs in a private Docker daemon called a den. This git worktree has no den yet. Create one with `stackden up` (empty databases) or `stackden up --from %s` (a copy of the main checkout's databases). Do not run docker compose on the host.", m.Name)
+			return about + fmt.Sprintf("This git worktree has no den yet. Create one with `stackden up` (empty databases) or `stackden up --from %s` (a copy of the main checkout's databases).", m.Name) + not
 		}
 		return ""
+	case den.Moved:
+		return about + fmt.Sprintf("The project was moved here from %s, and its den %q has not moved along yet. Run `stackden up` to take it along with its databases.", f.Dir, f.Name) + not
+	case den.Replaced:
+		return about + fmt.Sprintf("The den %q was made for another directory that was at %s before. `stackden up` tells how to go on; ask the user if you do not know whether this is the same project.", f.Name, f.At) + not
 	}
+	d, _ := den.ByName(dens, f.Name)
 	v, err := a.view(d.Name)
 	if err != nil {
 		return ""

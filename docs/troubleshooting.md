@@ -47,7 +47,7 @@ through stdin: `stackden exec 'cat > /tmp/dump.sql' < ~/dump.sql`.
 Run `stackden up` in the new place. A directory that was moved or renamed on the same disk is recognised, and its den comes
 along with the databases.
 
-After a move to another disk, or if you cloned the project again and deleted the old copy, say which den it had:
+After a move to another disk, say which den it had:
 
 ```
 stackden up --name shop --adopt
@@ -55,6 +55,16 @@ stackden up --name shop --adopt
 
 If you already have a new, empty den in the new place, remove that one first with `stackden rm`. `stackden ls` shows the
 names.
+
+## den "shop" belongs to another directory that was at this path before
+
+The den was made for a directory that has since been moved away or deleted, and now there is another one with the same name.
+stackden cannot know whether both are the same project, so it asks before the new one gets the databases:
+
+```
+stackden up --adopt          # the same project, for example cloned again
+stackden up --name other     # another project: give it a den of its own
+```
 
 ## My code changes do not show up
 

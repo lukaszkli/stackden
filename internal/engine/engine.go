@@ -176,6 +176,7 @@ type Container struct {
 	Status          string
 	Created         int64 // unix time
 	Ports           []Port
+	Mounts          []struct{ Type, Source string }
 	NetworkSettings struct {
 		Networks map[string]struct{ IPAddress string }
 	}

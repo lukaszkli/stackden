@@ -134,7 +134,7 @@ func TestComposeFile(t *testing.T) {
 	for _, env := range []string{"COMPOSE_FILE=docker-compose.dev.yml", "A=1\nexport COMPOSE_FILE=\"docker-compose.dev.yml:b.yml\" # dev",
 		"COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE=docker-compose.dev.yml;b.yml"} {
 		write(t, dir, ".env", env)
-		if got := ComposeFile(dir); filepath.Base(got) != "docker-compose.dev.yml" || DefaultProject(dir) != "shop" {
+		if got := ComposeFile(dir); filepath.Base(got) != "docker-compose.dev.yml" || StackName(dir, dir) != "shop" {
 			t.Errorf("%q: found %q", env, got)
 		}
 	}
@@ -148,23 +148,69 @@ func TestProjectName(t *testing.T) {
 	}
 }
 
-func TestDefaultProject(t *testing.T) {
-	for want, files := range map[string]map[string]string{
-		"":       {"README": "no compose file"},
-		"shop":   {"compose.yaml": "services:\n  a:\n    name: x\n"},
-		"fixed":  {"compose.yaml": "name: \"fixed\" # for all\nservices: {}\n"},
-		"env":    {"compose.yaml": "name: fixed\n", ".env": "A=1\nCOMPOSE_PROJECT_NAME=env\n"},
-		"docker": {"docker/compose.yaml": "services: {}\n", ".env": "COMPOSE_FILE=docker/compose.yaml\n"},
+func TestStackName(t *testing.T) {
+	for _, c := range []struct {
+		files     map[string]string
+		here, was string // the name in a directory called Shop, and if it was called Store
+	}{
+		{map[string]string{"README": "no compose file"}, "shop", "store"},
+		{map[string]string{"compose.yaml": "services:\n  a:\n    name: x\n"}, "shop", "store"},
+		{map[string]string{"compose.yaml": "name: \"fixed\" # for all\nservices: {}\n"}, "fixed", "fixed"},
+		{map[string]string{"compose.yaml": "name: fixed\n", ".env": "A=1\nCOMPOSE_PROJECT_NAME=env\n"}, "env", "env"},
+		{map[string]string{"docker/compose.yaml": "services: {}\n", ".env": "COMPOSE_FILE=docker/compose.yaml\n"}, "docker", "docker"},
 	} {
 		dir := filepath.Join(t.TempDir(), "Shop")
-		for name, text := range files {
+		for name, text := range c.files {
 			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			write(t, dir, name, text)
 		}
-		if got := DefaultProject(dir); got != want {
-			t.Errorf("%v: %q, want %q", files, got, want)
+		here, was := StackName(dir, dir), StackName(dir, "/x/Store")
+		if here != c.here || was != c.was {
+			t.Errorf("%v: %q and %q, want %q and %q", c.files, here, was, c.here, c.was)
 		}
+	}
+}
+
+func TestIsStackOf(t *testing.T) {
+	t.Setenv("COMPOSE_FILE", "")
+	dir := t.TempDir()
+	for _, d := range []string{"src", "tools", "named", "folder/docker"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, dir, "compose.yaml", "services: {}\n")
+	write(t, dir, "tools/compose.yaml", "services: {}\n")
+	write(t, dir, "named/compose.yaml", "name: fixed\n")
+	write(t, dir, "folder/docker/compose.yaml", "services: {}\n")
+	write(t, dir, "folder/.env", "COMPOSE_FILE=docker/compose.yaml\n")
+	for _, c := range []struct {
+		project, cwd, args string
+		want               bool
+	}{
+		{"", "", "up -d", true},
+		{"", "src", "--profile dev up", true},
+		{"", "", "-f compose.yaml -f tools/compose.yaml up", true},
+		{"", "tools", "-f ../compose.yaml up", true},
+		{"", "", "-p other up", false},
+		{"", "", "--project-name=other up", false},
+		{"", "tools", "up", false},
+		{"", "", "-f tools/compose.yaml up", false},
+		{"", "", "-f tools/compose.yaml --project-directory . up", true},
+		{"", "", "--project-directory tools up", false},
+		{"named", "named", "up", false},
+		{"folder", "folder", "up", true},
+		{"folder", "", "up", false},
+	} {
+		if got := IsStackOf(filepath.Join(dir, c.project), strings.Fields(c.args), filepath.Join(dir, c.cwd)); got != c.want {
+			t.Errorf("project %q, in %q: docker compose %s: %v", c.project, c.cwd, c.args, got)
+		}
+	}
+	// A name in .env goes before the one in the file, and a copy can need another.
+	write(t, dir, "named/.env", "COMPOSE_PROJECT_NAME=mine\n")
+	if !IsStackOf(filepath.Join(dir, "named"), []string{"up"}, filepath.Join(dir, "named")) {
+		t.Error("a name from .env was taken for one from the compose file")
 	}
 }
