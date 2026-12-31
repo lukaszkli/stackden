@@ -29,6 +29,18 @@ It is meant for people who run several coding agents on one repository, and work
   <img alt="The dashboard: three dens with their services, states and addresses" src="docs/dashboard-light.png">
 </picture>
 
+## What you get
+
+- **Nothing to add to the project.** No config file, no second compose file, no rewritten ports.
+- **Databases outlive the den.** `stackden rm` keeps them, and the next `stackden up` in the same directory uses them again.
+  Only `--purge` deletes them.
+- **A copy of a database in one command.** `stackden up --from shop` starts a branch with real data, and nothing you do there
+  reaches the original.
+- **Stacks come back after a crash.** A den cleans up what a killed Docker daemon leaves behind, which matters on WSL2.
+- **Agents know where they are.** They get the den's name and current URLs, and a Compose command aimed at the wrong
+  Docker daemon is stopped before it runs.
+- **One dashboard for all of it,** with logs, start and stop, and a button that moves the original ports.
+
 ## Install
 
 You need Linux or WSL2 with [Docker Engine](https://docs.docker.com/engine/install/) and cgroup v2, which is the default
@@ -91,17 +103,6 @@ does not protect your machine from code you don't trust. If you need that, use a
 It also doesn't help if your services call each other through hard-coded host ports from outside the den, or if all
 copies must share one database.
 
-## How it differs
-
-- **Nothing to add to the project.** No config file, no second compose file, no rewritten ports.
-- **Databases outlive the den.** `stackden rm` keeps them, and the next `stackden up` in the same directory uses them again.
-  Only `--purge` deletes them.
-- **Stacks come back after a crash.** A den cleans up what a killed Docker daemon leaves behind, which matters on WSL2.
-- **Agents know where they are.** They get the den's name and current URLs, and a Compose command aimed at the wrong
-  Docker daemon is stopped before it runs.
-
-There is a [comparison with other tools](docs/comparison.md).
-
 ## Why I built this
 
 I run several coding agents on the same repositories, and each of them needs the whole stack: web app, workers, database.
@@ -117,6 +118,5 @@ crash has more tests here than anything else.
 - [WSL2](docs/wsl.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [How it works](docs/how-it-works.md)
-- [Comparison with other tools](docs/comparison.md)
 
 MIT license. Bug reports are welcome; please include the output of `stackden doctor`.
