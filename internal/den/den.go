@@ -62,7 +62,7 @@ func Container(name string) string { return "stackden-" + name }
 func previous(name string) string { return Container(name) + "-PREVIOUS" }
 func copier(name string) string   { return Container(name) + "-COPY" }
 
-// DataVolume holds the den's /var/lib/docker: images, containers, databases.
+// DataVolume holds the den's /var/lib/docker: images, containers, volumes.
 func DataVolume(name string) string { return "stackden-" + name + "-data" }
 
 // HomeVolume holds /home/dev: logins, caches, shell history.

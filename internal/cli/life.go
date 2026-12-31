@@ -131,8 +131,8 @@ func (a *app) stop(args []string) error {
 }
 
 func (a *app) remove(args []string) error {
-	f := flags("rm [DEN...] [--purge]", "Remove a den. Its databases, images and home directory are kept, and the next\n`stackden up` in the same directory uses them again. Your project files are never\ntouched.")
-	purge := f.Bool("purge", false, "also delete the den's databases, images and home directory for good")
+	f := flags("rm [DEN...] [--purge]", "Remove a den. Its volumes (databases etc.), images and home directory are kept, and\nthe next `stackden up` in the same directory uses them again. Your project files are\nnever touched.")
+	purge := f.Bool("purge", false, "also delete the den's volumes (databases etc.), images and home directory for good")
 	yes := f.Bool("yes", false, "with --purge: do not ask")
 	pos, err := parse(f, args, manyArgs)
 	if err != nil {
@@ -166,7 +166,7 @@ func (a *app) remove(args []string) error {
 		return p
 	}
 	if *purge && !*yes {
-		what := fmt.Sprintf("This deletes all databases, images and the home directory of: %s.", strings.Join(pos, ", "))
+		what := fmt.Sprintf("This deletes all volumes (databases etc.), images and the home directory of: %s.", strings.Join(pos, ", "))
 		if !interactive() {
 			return problem{msg: what + " It cannot be undone.", try: "ask the user, then repeat the command with --yes", code: exitUsage}
 		}
@@ -247,7 +247,7 @@ func (a *app) use(args []string) error {
 }
 
 func (a *app) upgrade(args []string) error {
-	f := flags("upgrade [DEN...] [--all] [--memory 8g] [--gpu]", "Recreate a den with the current image, the current stackden.toml and new limits.\nDatabases, images and the home directory stay. Packages installed by hand with\napt are lost; list them under \"setup\" in stackden.toml instead.")
+	f := flags("upgrade [DEN...] [--all] [--memory 8g] [--gpu]", "Recreate a den with the current image, the current stackden.toml and new limits.\nVolumes (databases etc.), images and the home directory stay. Packages installed by\nhand with apt are lost; list them under \"setup\" in stackden.toml instead.")
 	all := f.Bool("all", false, "upgrade every den")
 	memory := f.String("memory", "", "new memory limit, for example 8g; \"none\" removes it")
 	gpu := f.Bool("gpu", false, "give the den access to the GPU")
@@ -345,7 +345,7 @@ func (a *app) recreate(d den.Den, spec den.Spec, cfg config.Config) error {
 }
 
 func (a *app) gc(args []string) error {
-	f := flags("gc [DEN...] [--all]", "Free disk space in running dens: images without a tag and the build cache.\nContainers, databases and tagged images stay.")
+	f := flags("gc [DEN...] [--all]", "Free disk space in running dens: images without a tag and the build cache.\nContainers, volumes and tagged images stay.")
 	all := f.Bool("all", false, "clean every running den, and den images of older stackden versions")
 	pos, err := parse(f, args, manyArgs)
 	if err != nil {

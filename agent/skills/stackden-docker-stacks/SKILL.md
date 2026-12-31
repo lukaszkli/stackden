@@ -6,13 +6,14 @@ description: Run a project's Docker Compose stack in its own isolated den with t
 # Running Docker stacks with stackden
 
 A den is a container with its own Docker daemon, made for one project directory. Two checkouts of a
-project can run the same stack at once: ports, container names and volumes never collide. The project is
-mounted at the same path inside, so you edit files and use git on the host as usual.
+project can run the same stack at once: ports, container names and volumes never collide. Each stack has
+volumes of its own, which survive `stackden stop`, `upgrade` and `rm`. The project is mounted at the
+same path inside, so you edit files and use git on the host as usual.
 
 ## The rule
 
 Everything that touches the stack goes through `stackden exec`. Plain `docker compose` on the host would
-start a second copy of the stack against empty databases.
+start a second copy of the stack with empty volumes (databases etc.).
 
 ```
 stackden up                                  # create or start the den, bring the stack up, print URLs
@@ -48,8 +49,8 @@ Stopping, removing or upgrading a den cuts off its jobs. Look at `stackden job l
 ```
 git worktree add ../shop-login -b login
 cd ../shop-login
-stackden up                       # empty databases
-stackden up --from shop           # or: a copy of den shop's databases
+stackden up                       # empty volumes (databases etc.)
+stackden up --from shop           # or: a copy of den shop's volumes
 ```
 
 Copying needs the source den stopped. `--pause-source` stops and restarts it; ask the user first.
@@ -63,9 +64,10 @@ Run `git worktree` commands on the host only: a den sees no other worktrees and 
 - After the project's directory was moved or renamed, `stackden up` in the new place takes the den along. If it
   does not find it, `stackden ls` shows the name: `stackden up --name DEN --adopt`.
 - If a den "belongs to another directory", ask the user whether this is the same project. `--adopt` gives it the
-  existing databases, `--name OTHER` a new den.
+  existing volumes, `--name OTHER` a new den.
 
 ## Ask the user first
 
-- `stackden rm --purge` and `docker compose down -v` delete databases for good. `stackden rm` keeps them.
+- `stackden rm --purge` and `docker compose down -v` delete volumes (databases, uploads etc.) for good.
+  `stackden rm` keeps them.
 - `stackden trust` approves commands from the project's `stackden.toml`. Show them to the user.

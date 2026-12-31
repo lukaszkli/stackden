@@ -17,9 +17,9 @@ import (
 	"github.com/lukaszkli/stackden/internal/engine"
 )
 
-// Compose names volumes, and so databases, after the directory of the project. A copy
-// or a project that was moved has another directory, but needs the names its data was
-// made with. That is why every den keeps a list of its stacks together with the data.
+// Compose names volumes after the directory of the project. A copy or a project that
+// was moved has another directory, but needs the names its data was made with. That is
+// why every den keeps a list of its stacks together with the data.
 const (
 	stacksFile  = ".stackden-stacks.json"    // in dataRoot
 	earlierFile = runDir + "/earlier-stacks" // what Compose needs to know, for everybody

@@ -44,7 +44,7 @@ the den of a project that was moved comes along.`
 func (a *app) up(args []string) error {
 	f := flags("up [DIR] [flags]", upHelp)
 	name := f.String("name", "", "name of a new den (default: the directory's name)")
-	from := f.String("from", "", "fill a new den with a copy of this den's databases, images and caches")
+	from := f.String("from", "", "fill a new den with a copy of this den's volumes (databases etc.), images and caches")
 	pause := f.Bool("pause-source", false, "with --from: stop the source den during the copy if it is running")
 	adopt := f.Bool("adopt", false, "take over the den or kept data of a project that was moved here or cloned again")
 	memory := f.String("memory", "", "memory limit of a new den, for example 8g")
@@ -627,7 +627,7 @@ func keptData(left []den.Leftover, name string) (den.Leftover, bool) {
 
 // checkMoved looks for dens that may belong to this project although its directory
 // is another one, for example after a move to another disk. The project would get a
-// new den, and its databases would seem to be lost.
+// new den, and its volumes would seem to be lost.
 func checkMoved(all []den.Home, name, usual string) error {
 	var names []string
 	for _, h := range all {
@@ -635,7 +635,7 @@ func checkMoved(all []den.Home, name, usual string) error {
 			continue
 		}
 		if h.Name == usual {
-			return problem{msg: fmt.Sprintf("den %q belongs to %s, which no longer exists. If you moved the project, the den can move along with its databases", h.Name, h.Dir),
+			return problem{msg: fmt.Sprintf("den %q belongs to %s, which no longer exists. If you moved the project, the den can move along with its volumes", h.Name, h.Dir),
 				try: fmt.Sprintf("stackden up --name %s --adopt, or `stackden up --name OTHER` for a new den", h.Name)}
 		}
 		names = append(names, h.Name)
@@ -723,7 +723,7 @@ func (a *app) copyFrom(src den.Den, name string, spec den.Spec, pause bool) (err
 			pause = confirm(fmt.Sprintf("Den %q is running. Stop it while its data is copied?", src.Name))
 		}
 		if !pause {
-			return problem{msg: fmt.Sprintf("den %q is running, and its databases can only be copied while it is stopped", src.Name),
+			return problem{msg: fmt.Sprintf("den %q is running, and its volumes can only be copied while it is stopped", src.Name),
 				try: fmt.Sprintf("stackden up --from %s --pause-source", src.Name), code: exitUsage}
 		}
 		if home(src.Name, src.Spec.Dir).Away() || src.BindsChanged() {

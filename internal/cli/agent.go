@@ -327,11 +327,11 @@ func (a *app) contextFor(dir string) string {
 	switch f.Place {
 	case den.Nowhere:
 		if m, ok := mainDen(dens, dir); ok {
-			return about + fmt.Sprintf("This git worktree has no den yet. Create one with `stackden up` (empty databases) or `stackden up --from %s` (a copy of the main checkout's databases).", m.Name) + not
+			return about + fmt.Sprintf("This git worktree has no den yet. Create one with `stackden up` (empty volumes) or `stackden up --from %s` (a copy of the main checkout's volumes, databases included).", m.Name) + not
 		}
 		return ""
 	case den.Moved:
-		return about + fmt.Sprintf("The project was moved here from %s, and its den %q has not moved along yet. Run `stackden up` to take it along with its databases.", f.Dir, f.Name) + not
+		return about + fmt.Sprintf("The project was moved here from %s, and its den %q has not moved along yet. Run `stackden up` to take it along with its volumes.", f.Dir, f.Name) + not
 	case den.Replaced:
 		return about + fmt.Sprintf("The den %q was made for another directory that was at %s before. `stackden up` tells how to go on; ask the user if you do not know whether this is the same project.", f.Name, f.At) + not
 	}

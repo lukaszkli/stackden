@@ -46,7 +46,7 @@ Long tasks
 
 Lifecycle
   start | stop [DEN]   start the den without touching the stack, or stop it
-  rm [DEN]             remove the den, keep its databases (--purge deletes them)
+  rm [DEN]             remove the den, keep its volumes (--purge deletes them)
   upgrade [DEN]        recreate the den with current image and settings, keep data
   gc [DEN]             free disk space: dangling images and build cache
 
@@ -425,7 +425,7 @@ func noDen(p project, dir string) error {
 	case r.Worktree:
 		e.msg = "this git worktree has no den of its own yet"
 		if ok {
-			e.try = fmt.Sprintf("stackden up, or `stackden up --from %s` to start with a copy of its databases", d.Name)
+			e.try = fmt.Sprintf("stackden up, or `stackden up --from %s` to start with a copy of its volumes", d.Name)
 		}
 	}
 	return e

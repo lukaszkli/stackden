@@ -298,7 +298,7 @@ func TestDataSurvives(t *testing.T) {
 	limit("of a den made again")
 	orders(t, dir, 1)
 
-	fails(t, 2, "deletes all databases", dir, "rm", "--purge")
+	fails(t, 2, "deletes all volumes", dir, "rm", "--purge")
 	orders(t, dir, 1)
 	ok(t, dir, "rm", "--purge", "--yes")
 	if vols := sh(t, dir, "docker volume ls -q --filter label=stackden.den=e2e-data"); vols != "" {

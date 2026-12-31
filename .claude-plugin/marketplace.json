@@ -6,7 +6,7 @@
     {
       "name": "stackden",
       "source": "./agent",
-      "description": "Runs each project's Docker stack in its own den, so parallel checkouts never fight over ports or databases."
+      "description": "Runs each project's Docker stack in its own den, so parallel checkouts never fight over ports or volumes."
     }
   ]
 }

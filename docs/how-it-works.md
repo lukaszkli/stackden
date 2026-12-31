@@ -32,16 +32,17 @@ of its own. A linked worktree never uses the den of the main checkout.
 
 ## Data
 
-Each den has two volumes: `stackden-NAME-data` for its Docker daemon (images, containers, databases) and
-`stackden-NAME-home` for logins, caches and shell history. Removing or upgrading a den replaces only the container.
+On your machine, each den has two volumes. `stackden-NAME-data` belongs to its Docker daemon and holds images, containers and
+the volumes of your stack (databases etc.), apart from those of every other stack. `stackden-NAME-home` holds logins, caches
+and shell history. Both survive when you stop, upgrade or remove the den; `stackden rm --purge` deletes them.
 
 A den belongs to a directory, not to a path. stackden notes the directory's inode number and the time it was made. If you
-rename the project, its den comes along, and another project that you put at the old path does not get its databases. Where
+rename the project, its den comes along, and another project that you put at the old path does not get its volumes. Where
 the file system does not record that time, as on Windows drives in WSL, stackden goes by the path. For a folder of a git
 repository, its place in the repository counts as well, because git deletes such folders and makes them again when you
 switch branches.
 
-Compose names database volumes after its project, which usually has the name of the directory. A copy or a renamed project
+Compose names volumes after its project, which usually has the name of the directory. A copy or a renamed project
 is in another directory and still has to find its volumes. So each den keeps a list of the stacks that ran in it, next to
 their data, and `docker compose` in the den gives every stack the name it had before. A name from `-p`, from the environment
 of the command or from the compose file always wins. `stackden exec docker compose ls --all` shows the names.

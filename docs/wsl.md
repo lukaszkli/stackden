@@ -26,7 +26,7 @@ To free space, first inside Linux:
 ```
 stackden ls --size        # which den takes how much
 stackden gc --all         # untagged images, build cache
-stackden rm --purge NAME  # a den you no longer need, with its databases
+stackden rm --purge NAME  # a den you no longer need, with its volumes
 ```
 
 The file on the Windows side stays as large as it was until you compact it. Run `sudo fstrim -a` in Linux, then in a

@@ -33,8 +33,11 @@ With one project at a time, this is a nuisance. With several agents, it decides 
 
 ## With stackden
 
-Each copy of each project gets a **den**: a container with a Docker daemon of its own. In there port 3000 is free, the
-database is private, and your compose file runs exactly as it is.
+Each copy of each project gets a **den**: a container with a Docker daemon of its own. In there port 3000 is free, and your
+compose file runs exactly as it is.
+
+Every stack has its own volumes (databases, uploads etc.), independent of all the others. They survive a stop, a crash, a
+reboot and even `stackden rm`, and stay until you delete them with `stackden rm --purge` or `docker compose down -v`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dens-dark.svg">
@@ -78,9 +81,9 @@ your first den; `stackden dash` prints its address.
 - **Several versions of one project.** One git worktree and one den per branch. Agents start, stop, rebuild and migrate
   without noticing each other.
 - **Reviews that don't interrupt you.** Open a pull request as a running app while your own work stays where it is.
-- **Risky ideas.** `stackden up --from shop` starts with a copy of your database. If the migration goes wrong, throw the den
-  away. The original never knew.
-- **Coming back later.** Stop a den and its memory is free. Start it next week and the data is still there.
+- **Risky ideas.** `stackden up --from shop` starts with a copy of all volumes, databases included. If the migration
+  goes wrong, throw the den away. The original never knew.
+- **Coming back later.** Stop a den and its memory is free. Start it next week and its volumes are still there.
 
 ## Ready for agents
 
@@ -136,7 +139,7 @@ stackden exec 'npm run migrate && npm test'
 stackden exec docker compose up -d --build    # after changing code that is built into an image
 stackden status                               # what runs, on which URLs, what is broken
 stackden stop                                 # free the memory, keep everything
-stackden rm                                   # remove the den, keep its databases
+stackden rm                                   # remove the den, keep its volumes
 ```
 
 You keep editing files and using git as always. The project has the same path inside, so error messages and stack traces

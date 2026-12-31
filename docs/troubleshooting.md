@@ -45,7 +45,7 @@ through stdin: `stackden exec 'cat > /tmp/dump.sql' < ~/dump.sql`.
 ## I moved the project
 
 Run `stackden up` in the new place. A directory that was moved or renamed on the same disk is recognised, and its den comes
-along with the databases.
+along with its volumes.
 
 After a move to another disk, say which den it had:
 
@@ -59,7 +59,7 @@ names.
 ## den "shop" belongs to another directory that was at this path before
 
 The den was made for a directory that has since been moved away or deleted, and now there is another one with the same name.
-stackden cannot know whether both are the same project, so it asks before the new one gets the databases:
+stackden cannot know whether both are the same project, so it asks before the new one gets the volumes:
 
 ```
 stackden up --adopt          # the same project, for example cloned again
