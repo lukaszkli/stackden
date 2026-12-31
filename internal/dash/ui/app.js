@@ -59,8 +59,8 @@ function isBad(s) {
 
 function address(port) {
   if (!port || !port.url) return "";
-  if (!port.url.startsWith("http://")) return el("span", { class: "address" }, port.url);
-  return el("a", { href: port.url, target: "_blank", rel: "noopener" }, port.url.replace("http://", ""));
+  if (!/^https?:/.test(port.url)) return el("span", { class: "address" }, port.url);
+  return el("a", { href: port.url, target: "_blank", rel: "noopener" }, port.url.replace(/^https?:\/\//, ""));
 }
 
 function rows(den) {
@@ -111,11 +111,12 @@ function notes(den, active) {
 function section(den) {
   const active = state.active === den.name;
   const working = busy.has(den.name);
-  const button = (label, action, doing) => {
-    const b = el("button", { type: "button", "data-key": `${action} ${den.name}`, onclick: () => act(den.name, action, doing) }, label);
-    b.disabled = working;
-    return b;
-  };
+  // A disabled button would lose the keyboard focus, so a busy one only ignores
+  // clicks. Stop and Start share a key: one takes the other's place.
+  const button = (label, action, doing) => el("button", {
+    type: "button", "data-key": `${action === "use" ? "use" : "power"} ${den.name}`, "aria-disabled": String(working),
+    onclick: () => { if (!busy.has(den.name)) act(den.name, action, doing); },
+  }, label);
   const actions = el("div", { class: "actions" });
   if (den.state === "running") {
     actions.append(active ? el("span", { class: "facts" }, "Has the original ports") : button("Use original ports", "use", "switching ports"));
@@ -136,23 +137,44 @@ function section(den) {
     ...notes(den, active).map((t) => el("p", { class: "note" }, t)));
 }
 
+// Redrawing between pressing and releasing the mouse button would swallow the click.
+let pressed = false;
+let due = false;
+addEventListener("pointerdown", () => { pressed = true; });
+for (const end of ["pointerup", "pointercancel"]) {
+  addEventListener(end, () => setTimeout(() => {
+    pressed = false;
+    if (due) render();
+  }));
+}
+
 function render() {
-  if (!state) return;
+  due = pressed;
+  if (!state || pressed) return;
   const focused = document.activeElement?.dataset?.key;
   const dens = state.dens.length ? state.dens.map(section) : [el("div", { class: "empty" },
     el("p", {}, "No dens yet."),
     el("p", {}, "In a project with a compose file, run ", el("code", {}, "stackden up"), "."))];
-  $("dens").replaceChildren(...dens);
-  // Redrawing must not take the keyboard focus away.
-  if (focused) for (const b of document.querySelectorAll("[data-key]")) if (b.dataset.key === focused) b.focus();
+  // What did not change stays in place, together with selected text.
+  const old = [...$("dens").children];
+  dens.forEach((node, i) => {
+    if (!old[i]) $("dens").append(node);
+    else if (!old[i].isEqualNode(node)) old[i].replaceWith(node);
+  });
+  old.slice(dens.length).forEach((node) => node.remove());
+  if (focused && document.activeElement?.dataset?.key !== focused) {
+    for (const b of document.querySelectorAll("[data-key]")) if (b.dataset.key === focused) b.focus();
+  }
   const disk = state.disk;
   $("disk").textContent = disk ? `${size(disk.free)} free on the ${disk.name}` : "";
   $("disk").className = disk && disk.free < 10 * 2 ** 30 ? "warn" : "";
 }
 
 let logsTimer = 0;
+let logsRun = 0; // tells an answer for a window that was closed since
 
 async function showLogs(den, service, container) {
+  const run = ++logsRun;
   const box = $("logs-text");
   $("logs-title").textContent = `${den}: ${service}`;
   box.textContent = "";
@@ -161,6 +183,7 @@ async function showLogs(den, service, container) {
     try {
       const res = await fetch(`/api/logs?${new URLSearchParams({ den, container, tail: 500 })}`);
       const text = res.ok ? await res.text() : (await res.json()).error;
+      if (run !== logsRun) return;
       const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
       if (text !== box.textContent) box.textContent = text || "The log is empty.";
       if (atEnd) box.scrollTop = box.scrollHeight;
@@ -168,21 +191,37 @@ async function showLogs(den, service, container) {
   };
   clearInterval(logsTimer);
   await load();
+  if (run !== logsRun) return;
   box.scrollTop = box.scrollHeight;
-  if ($("logs").open) logsTimer = setInterval(load, 2000);
+  logsTimer = setInterval(load, 2000);
 }
 
-$("logs").addEventListener("close", () => clearInterval(logsTimer));
+$("logs").addEventListener("close", () => {
+  logsRun++;
+  clearInterval(logsTimer);
+});
 $("logs-close").addEventListener("click", () => $("logs").close());
 
-const events = new EventSource("/api/events");
-events.onmessage = (e) => {
-  const wasLost = $("notice").dataset.lost;
-  if (wasLost) { notice(""); delete $("notice").dataset.lost; }
-  state = JSON.parse(e.data);
-  render();
-};
-events.onerror = () => {
-  notice("Lost the connection to the dashboard. Trying again.");
-  $("notice").dataset.lost = "1";
-};
+let events = null;
+
+function connect() {
+  events = new EventSource("/api/events");
+  events.onmessage = (e) => {
+    if ($("notice").dataset.lost) { notice(""); delete $("notice").dataset.lost; }
+    state = JSON.parse(e.data);
+    render();
+  };
+  events.onerror = () => {
+    notice("Lost the connection to the dashboard. Trying again.");
+    $("notice").dataset.lost = "1";
+  };
+}
+
+// Browsers allow six connections to one address, and each open page would hold
+// one. Pages in the background give theirs back.
+document.addEventListener("visibilitychange", () => {
+  events?.close();
+  events = null;
+  if (!document.hidden) connect();
+});
+if (!document.hidden) connect();

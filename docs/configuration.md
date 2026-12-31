@@ -1,7 +1,7 @@
 # Configuration
 
-stackden works without configuration. If a project needs more than `docker compose up -d`, put a `stackden.toml` next to
-its compose file. Every key is optional.
+stackden works without configuration, and `COMPOSE_FILE` in the project's `.env` counts. If a project needs more than
+`docker compose up -d`, put a `stackden.toml` next to its compose file. Every key is optional.
 
 ```toml
 # Brings the stack up. Default: docker compose up -d
@@ -33,12 +33,17 @@ An unknown key is an error, so a typo does not go unnoticed.
 
 `up`, `setup` and `image` run code. Because the file comes with the repository, stackden asks before it uses them for the
 first time and again after every change to the file. Without a terminal it refuses; `stackden trust` shows and
-approves the commands. An approval covers all worktrees of the repository.
+approves the commands. An approval covers all worktrees of the repository, and each branch can have an approved version
+of its own.
+
+The question is asked on the host. `stackden up` inside a den runs the file as it is, because whoever is in there can run
+anything in that den already.
 
 ## When changes take effect
 
 `up` and `copy` apply to the next `stackden up`. For `memory`, `gpu` and `image`, run `stackden upgrade`, which
-recreates the den and keeps its data. `setup` runs again when the file changes or the den is recreated.
+recreates the den and keeps its data. If the new den does not start, the old one comes back. `setup` runs again when the
+file changes or the den is recreated.
 
 ## Browsers for tests
 

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lukaszkli/stackden/image"
@@ -46,14 +47,26 @@ func (m *Manager) imageFor(s Spec) string {
 	return m.Image()
 }
 
-// docker runs the CLI, for what needs its client side: run, pull and build.
+// docker runs the CLI, for what needs its client side: create, pull and build.
 func (m *Manager) docker(ctx context.Context, show bool, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "docker", args...)
-	cmd.Env = append(os.Environ(), "DOCKER_HOST=unix://"+m.Engine.Socket, "DOCKER_BUILDKIT=1")
-	var out, errb strings.Builder
-	cmd.Stdout, cmd.Stderr = &out, &errb
+	cmd := m.command(ctx, args...)
 	if show && m.Out != nil {
 		cmd.Stdout, cmd.Stderr = m.Out, m.Out
+	}
+	return output(cmd)
+}
+
+func (m *Manager) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Env = append(os.Environ(), "DOCKER_HOST=unix://"+m.Engine.Socket, "DOCKER_BUILDKIT=1")
+	return cmd
+}
+
+// output runs a command and returns what it printed, or its message as an error.
+func output(cmd *exec.Cmd) (string, error) {
+	var out, errb strings.Builder
+	if cmd.Stdout == nil {
+		cmd.Stdout, cmd.Stderr = &out, &errb
 	}
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(errb.String())
@@ -147,12 +160,12 @@ func (e ErrOtherDir) Error() string {
 
 // ensureVolumes creates the den's volumes or checks that existing ones are its own.
 // It reports whether data from an earlier den is being reused.
-func (m *Manager) ensureVolumes(ctx context.Context, name, dir string, adopt bool) (reused bool, err error) {
+func (m *Manager) ensureVolumes(ctx context.Context, name string, s Spec, adopt bool) (reused bool, err error) {
 	for _, v := range []struct{ name, kind string }{{DataVolume(name), "data"}, {HomeVolume(name), "home"}} {
 		vol, err := m.Engine.Volume(ctx, v.name)
 		if errors.Is(err, engine.ErrNotFound) {
 			err = m.Engine.CreateVolume(ctx, v.name, map[string]string{
-				api.LabelDen: name, api.LabelDir: dir, api.LabelKind: v.kind})
+				api.LabelDen: name, api.LabelDir: s.Dir, api.LabelKind: v.kind, api.LabelProject: s.ComposeProject()})
 			if err != nil {
 				return false, err
 			}
@@ -164,7 +177,7 @@ func (m *Manager) ensureVolumes(ctx context.Context, name, dir string, adopt boo
 		if vol.Labels[api.LabelDen] != name {
 			return false, fmt.Errorf("volume %q exists but was not created by stackden; choose another name with --name", v.name)
 		}
-		if was := vol.Labels[api.LabelDir]; was != dir && !adopt {
+		if was := vol.Labels[api.LabelDir]; was != s.Dir && !adopt {
 			return false, ErrOtherDir{Name: name, Dir: was}
 		}
 		if v.kind == "data" {
@@ -187,27 +200,38 @@ func (m *Manager) Create(ctx context.Context, name string, s Spec, adopt bool) (
 	if err := m.ensureNetwork(ctx); err != nil {
 		return false, err
 	}
-	reused, err = m.ensureVolumes(ctx, name, s.Dir, adopt)
+	if err := m.notCopying(ctx, name); err != nil {
+		return false, err
+	}
+	reused, err = m.ensureVolumes(ctx, name, s, adopt)
 	if err != nil {
 		return false, err
 	}
 	return reused, m.run(ctx, name, s)
 }
 
+// run makes the den's container, starts it and waits until it is usable.
 func (m *Manager) run(ctx context.Context, name string, s Spec) error {
-	args, err := RunArgs(name, s, m.imageFor(s), m.Version)
+	args, labels, err := CreateArgs(name, s, m.imageFor(s), m.Version)
 	if err != nil {
 		return err
 	}
-	if _, err := m.docker(ctx, false, args...); err != nil {
-		// Docker leaves a created container behind when starting it fails. It would
-		// hold the name, so the next attempt would fail for a confusing reason.
-		if dens, lerr := List(ctx, m.Engine); lerr == nil {
-			if d, ok := ByName(dens, name); ok && d.State == "created" {
-				_ = m.Engine.Remove(ctx, d.ID)
-			}
+	// Creating takes a moment only. It is not interrupted, because the container it
+	// leaves would hold the name and nobody would know its id.
+	cmd := m.command(context.WithoutCancel(ctx), args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(cmd.Env, api.EnvToken+"="+s.Token)
+	cmd.Stdin = strings.NewReader(labels)
+	id, err := output(cmd)
+	if err != nil {
+		if strings.Contains(err.Error(), "is already in use by container") {
+			err = errors.New("another process has just created it; try again")
 		}
 		return fmt.Errorf("cannot create den %q: %w", name, err)
+	}
+	if err := m.Engine.Start(ctx, id); err != nil {
+		_ = m.Engine.Remove(context.WithoutCancel(ctx), id)
+		return fmt.Errorf("cannot start den %q: %w", name, err)
 	}
 	return m.WaitReady(ctx, name)
 }
@@ -254,12 +278,8 @@ func unixTime(rfc string) string {
 
 // Start starts a stopped den and waits for it.
 func (m *Manager) Start(ctx context.Context, d Den) error {
-	busy, err := m.copying(ctx, d.Name)
-	if err != nil {
+	if err := m.notCopying(ctx, d.Name); err != nil {
 		return err
-	}
-	if busy {
-		return fmt.Errorf("the data of den %q is being copied; start it when the copy is done", d.Name)
 	}
 	if d.State != "running" {
 		if err := m.Engine.Start(ctx, d.ID); err != nil {
@@ -271,21 +291,54 @@ func (m *Manager) Start(ctx context.Context, d Den) error {
 
 // Stop shuts a den down, giving its databases time to finish.
 func (m *Manager) Stop(ctx context.Context, d Den) error {
-	return m.Engine.Stop(ctx, d.ID, StopGrace)
+	before, _, err := m.Engine.State(ctx, d.ID)
+	if err != nil || !before.Running {
+		return err
+	}
+	if err := m.Engine.Stop(ctx, d.ID, StopGrace); err != nil {
+		return err
+	}
+	const killed = 137
+	if st, _, err := m.Engine.State(ctx, d.ID); err == nil && st.ExitCode == killed && before.Status == "running" {
+		m.Log("warning: den %s did not finish within %s and was killed; its databases may need a recovery on the next start", d.Name, StopGrace)
+	}
+	return nil
 }
 
 // Remove deletes the container and keeps both volumes.
 func (m *Manager) Remove(ctx context.Context, d Den) error {
-	if d.State == "running" || d.State == "restarting" {
-		if err := m.Stop(ctx, d); err != nil {
-			return err
-		}
+	if err := m.Stop(ctx, d); err != nil {
+		return err
 	}
 	return m.Engine.Remove(ctx, d.ID)
 }
 
+// removeHelpers deletes containers that an interrupted copy or upgrade left. They
+// would keep the volumes in use.
+func (m *Manager) removeHelpers(ctx context.Context, name string) error {
+	for c, label := range map[string]string{previous(name): api.LabelDen, copier(name): api.LabelCopying} {
+		value, err := m.Engine.Label(ctx, c, label)
+		if errors.Is(err, engine.ErrNotFound) {
+			continue
+		}
+		if err == nil && value == "" {
+			err = fmt.Errorf("container %q was not created by stackden", c)
+		}
+		if err == nil {
+			err = m.Engine.Remove(ctx, c)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Purge deletes the volumes of a den whose container is already gone.
 func (m *Manager) Purge(ctx context.Context, name string) error {
+	if err := m.removeHelpers(ctx, name); err != nil {
+		return err
+	}
 	for _, v := range []string{DataVolume(name), HomeVolume(name)} {
 		vol, err := m.Engine.Volume(ctx, v)
 		if errors.Is(err, engine.ErrNotFound) {
@@ -305,7 +358,8 @@ func (m *Manager) Purge(ctx context.Context, name string) error {
 }
 
 // Recreate replaces the container, for example after an image update or a change
-// of its settings. Data and home stay.
+// of its settings. Data and home stay. If the new container does not work, the old
+// one comes back.
 func (m *Manager) Recreate(ctx context.Context, d Den, s Spec) error {
 	if s.Image == "" {
 		if err := m.EnsureImage(ctx); err != nil {
@@ -314,24 +368,54 @@ func (m *Manager) Recreate(ctx context.Context, d Den, s Spec) error {
 	} else if _, err := m.Engine.ImageID(ctx, s.Image); err != nil {
 		return fmt.Errorf("image %s: %w", s.Image, err)
 	}
-	if err := m.Remove(ctx, d); err != nil {
+	if err := m.notCopying(ctx, d.Name); err != nil {
 		return err
 	}
-	return m.run(ctx, d.Name, s)
-}
-
-func (m *Manager) copying(ctx context.Context, src string) (bool, error) {
-	cs, err := m.Engine.Containers(ctx, api.LabelCopying+"="+src)
-	return len(cs) > 0, err
-}
-
-// CopyData fills a new den's data volume with a copy of a stopped den's data.
-func (m *Manager) CopyData(ctx context.Context, src Den, name, dir string) error {
-	if src.State == "running" || src.State == "restarting" {
-		return fmt.Errorf("den %q is running", src.Name)
+	if err := m.removeHelpers(ctx, d.Name); err != nil {
+		return err
 	}
+	always := context.WithoutCancel(ctx)
+	err := m.Stop(ctx, d)
+	if err == nil {
+		if err = m.Engine.Rename(always, d.ID, previous(d.Name)); err == nil {
+			if err = m.run(ctx, d.Name, s); err == nil {
+				return m.Engine.Remove(always, d.ID)
+			}
+			if fresh, lerr := m.Engine.Label(always, Container(d.Name), api.LabelDen); lerr == nil && fresh == d.Name {
+				_ = m.Engine.Remove(always, Container(d.Name))
+			}
+			if rerr := m.Engine.Rename(always, d.ID, Container(d.Name)); rerr != nil {
+				return errors.Join(err, rerr)
+			}
+		}
+	}
+	if d.State == "running" {
+		m.Log("bringing the den back as it was")
+		// An interrupted stop may still be going on.
+		if serr := errors.Join(m.Stop(always, d), m.Engine.Start(always, d.ID), m.WaitReady(always, d.Name)); serr != nil {
+			return errors.Join(err, serr)
+		}
+	}
+	return err
+}
+
+func (m *Manager) notCopying(ctx context.Context, name string) error {
+	cs, err := m.Engine.Containers(ctx, api.LabelCopying+"="+name)
+	if err == nil && len(cs) > 0 {
+		err = fmt.Errorf("the data of den %q is being copied; try again when the copy is done", name)
+	}
+	return err
+}
+
+// CopyData fills the data volume of a new den with a copy of a stopped den's data.
+func (m *Manager) CopyData(ctx context.Context, src Den, name string, s Spec) error {
 	if err := CheckName(name); err != nil {
 		return err
+	}
+	if st, _, err := m.Engine.State(ctx, src.ID); err != nil {
+		return err
+	} else if st.Running {
+		return fmt.Errorf("den %q is running", src.Name)
 	}
 	if _, err := m.Engine.Volume(ctx, DataVolume(name)); err == nil {
 		return fmt.Errorf("den %q already has data; remove it first with `stackden rm %s --purge`", name, name)
@@ -339,20 +423,26 @@ func (m *Manager) CopyData(ctx context.Context, src Den, name, dir string) error
 	if err := m.EnsureImage(ctx); err != nil {
 		return err
 	}
-	if _, err := m.ensureVolumes(ctx, name, dir, false); err != nil {
+	if _, err := m.ensureVolumes(ctx, name, s, false); err != nil {
 		return err
 	}
 	m.Log("copying the data of %s to %s", src.Name, name)
 	// Docker's layer metadata lives in trusted.* attributes, which cp can only
 	// see and keep with CAP_SYS_ADMIN.
 	_, err := m.docker(ctx, false, "run", "--rm", "--pull=never", "--network", "none",
-		"--name", "stackden-copy-"+name, "--label", api.LabelCopying+"="+src.Name,
+		"--name", copier(name), "--label", api.LabelCopying+"="+src.Name,
 		"--cap-add", "SYS_ADMIN",
 		"--volume", DataVolume(src.Name)+":/src:ro", "--volume", DataVolume(name)+":/dst",
 		m.Image(), "_copy")
-	if err != nil {
-		_ = m.Purge(context.Background(), name)
-		return fmt.Errorf("copying failed: %w", err)
+	if err == nil {
+		return nil
 	}
-	return nil
+	if ctx.Err() != nil {
+		err = errors.New("interrupted")
+	}
+	// The copy goes on in its container when only the client was interrupted.
+	if perr := m.Purge(context.WithoutCancel(ctx), name); perr != nil {
+		err = errors.Join(err, perr)
+	}
+	return fmt.Errorf("copying failed: %w", err)
 }

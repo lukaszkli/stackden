@@ -1,8 +1,12 @@
 package cli
 
 import (
+	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
 	"time"
 
@@ -32,6 +36,20 @@ func (a *app) pick(names []string, all bool) ([]den.Den, error) {
 
 const manyArgs = 100
 
+// locked runs a change of one den while no other stackden command works on it, and
+// with the state it has then: between two dens, minutes can pass.
+func (a *app) locked(d den.Den, change func(den.Den) error) error {
+	unlock, err := a.lock(d.Spec.Dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if d, err = a.find(d.Name); err != nil {
+		return err
+	}
+	return change(d)
+}
+
 func (a *app) start(args []string) error {
 	f := flags("start [DEN...] [--all]", "Start a den. Containers with a restart policy come back with it; `stackden up`\nbrings back the whole stack.")
 	all := f.Bool("all", false, "start every den")
@@ -44,7 +62,7 @@ func (a *app) start(args []string) error {
 		return err
 	}
 	for _, d := range dens {
-		if err := a.m.Start(a.ctx, d); err != nil {
+		if err := a.locked(d, func(d den.Den) error { return a.m.Start(a.ctx, d) }); err != nil {
 			return err
 		}
 		fmt.Printf("%s is running\n", d.Name)
@@ -88,7 +106,7 @@ func (a *app) remove(args []string) error {
 	if err != nil {
 		return err
 	}
-	left, err := den.Leftovers(a.ctx, a.engine, dens)
+	left, err := a.leftovers(dens)
 	if err != nil {
 		return err
 	}
@@ -101,11 +119,12 @@ func (a *app) remove(args []string) error {
 	}
 	// Check every name first, so that a typo in the last one changes nothing.
 	for _, n := range pos {
-		if _, ok := den.ByName(dens, n); ok || *purge && isLeftover(left, n) {
+		_, isLeft := keptData(left, n)
+		if _, ok := den.ByName(dens, n); ok || *purge && isLeft {
 			continue
 		}
 		p := problem{msg: fmt.Sprintf("there is no den named %q", n), try: "stackden ls", code: exitNoDen}
-		if isLeftover(left, n) {
+		if isLeft {
 			p = problem{msg: fmt.Sprintf("den %q is already removed; only its data is left", n), try: "stackden rm --purge " + n}
 		}
 		return p
@@ -120,30 +139,45 @@ func (a *app) remove(args []string) error {
 		}
 	}
 	for _, n := range pos {
+		data, _ := keptData(left, n)
+		dir := data.Dir
 		if d, ok := den.ByName(dens, n); ok {
-			if err := a.m.Remove(a.ctx, d); err != nil {
-				return err
-			}
+			dir = d.Spec.Dir
 		}
-		if !*purge {
-			fmt.Printf("%s is removed; its data is kept\n", n)
-			continue
-		}
-		if err := a.m.Purge(a.ctx, n); err != nil {
+		if err := a.removeOne(n, dir, *purge); err != nil {
 			return err
 		}
-		fmt.Printf("%s and its data are deleted\n", n)
 	}
 	return nil
 }
 
-func isLeftover(left []den.Leftover, name string) bool {
-	for _, l := range left {
-		if l.Name == name {
-			return true
+func (a *app) removeOne(name, dir string, purge bool) error {
+	unlock, err := a.lock(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	dens, err := den.List(a.ctx, a.engine)
+	if err != nil {
+		return err
+	}
+	if d, ok := den.ByName(dens, name); ok {
+		if err := a.m.Remove(a.ctx, d); err != nil {
+			return err
 		}
 	}
-	return false
+	if !purge {
+		fmt.Printf("%s is removed; its data is kept\n", name)
+		return nil
+	}
+	if err := a.m.Purge(a.ctx, name); err != nil {
+		return err
+	}
+	if err := config.Forget(name); err != nil {
+		return err
+	}
+	fmt.Printf("%s and its data are deleted\n", name)
+	return nil
 }
 
 func (a *app) use(args []string) error {
@@ -208,27 +242,27 @@ func (a *app) upgrade(args []string) error {
 		if err != nil {
 			return err
 		}
-		spec := d.Spec
-		spec.Image, spec.GPU = cfg.Image, spec.GPU || cfg.GPU || *gpu
-		if cfg.Memory != "" {
-			spec.Memory = cfg.Memory
-		}
-		if *memory != "" {
-			spec.Memory = strings.TrimPrefix(*memory, "none")
-		}
-		if spec.Image != "" {
-			if err := a.pullCustom(spec.Image); err != nil {
+		if cfg.Image != "" {
+			if err := a.pullCustom(cfg.Image); err != nil {
 				return err
 			}
 		}
-		if spec == d.Spec && (spec.Image != "" || d.ImageID == current) && !*force {
-			fmt.Printf("%s is up to date\n", d.Name)
-			continue
-		}
-		if err := a.recreate(d, spec, cfg); err != nil {
+		if err := a.locked(d, func(d den.Den) error {
+			spec := d.Spec
+			spec.Image, spec.GPU = cfg.Image, spec.GPU || cfg.GPU || *gpu
+			spec.Memory = strings.TrimPrefix(cmp.Or(*memory, cfg.Memory, spec.Memory), "none")
+			if spec == d.Spec && (spec.Image != "" || d.ImageID == current) && !*force {
+				fmt.Printf("%s is up to date\n", d.Name)
+				return nil
+			}
+			if err := a.recreate(d, spec, cfg); err != nil {
+				return err
+			}
+			fmt.Printf("%s is upgraded\n", d.Name)
+			return nil
+		}); err != nil {
 			return err
 		}
-		fmt.Printf("%s is upgraded\n", d.Name)
 	}
 	_, err = a.ensureDash()
 	return err
@@ -237,28 +271,33 @@ func (a *app) upgrade(args []string) error {
 // recreate replaces a den's container and leaves it as it was: stopped, or
 // running with the same containers.
 func (a *app) recreate(d den.Den, spec den.Spec, cfg config.Config) error {
+	// Ctrl-C must not leave the project without its den.
+	ctx, stop := signal.NotifyContext(a.ctx, os.Interrupt)
+	defer stop()
 	var had []string
 	if d.State == "running" {
 		had = a.runningContainers(d)
 	}
-	if err := a.m.Recreate(a.ctx, d, spec); err != nil {
+	if err := a.m.Recreate(ctx, d, spec); err != nil {
+		a.startContainers(d, had) // the old one is back
+		if ctx.Err() != nil {
+			err = fmt.Errorf("interrupted (%w)", err)
+		}
 		return err
 	}
-	dens, err := den.List(a.ctx, a.engine)
+	a.remember(d.Name, spec)
+	fresh, err := a.find(d.Name)
 	if err != nil {
 		return err
 	}
-	fresh, ok := den.ByName(dens, d.Name)
-	if !ok {
-		return fmt.Errorf("den %q disappeared", d.Name)
-	}
-	if err := a.setup(fresh, cfg); err != nil {
-		return err
-	}
+	serr := a.setup(fresh, cfg)
 	if d.State != "running" {
-		return a.m.Stop(a.ctx, fresh)
+		return errors.Join(serr, a.m.Stop(context.WithoutCancel(ctx), fresh))
 	}
 	a.startContainers(fresh, had)
+	if serr != nil {
+		return serr
+	}
 	_, err = a.settle(d.Name, time.Minute)
 	return err
 }

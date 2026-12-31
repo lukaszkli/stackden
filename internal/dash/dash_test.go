@@ -1,6 +1,8 @@
 package dash
 
 import (
+	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -17,7 +19,7 @@ import (
 )
 
 func TestProtect(t *testing.T) {
-	s := &server{port: 21000}
+	s := &server{port: 21000, uid: 1000}
 	h := s.protect(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	for _, c := range []struct {
 		name, method, host, origin, ctype string
@@ -33,6 +35,7 @@ func TestProtect(t *testing.T) {
 		{"plain form", "POST", "localhost:21000", "", "text/plain", 415},
 	} {
 		r := httptest.NewRequest(c.method, "/", nil)
+		r = r.WithContext(context.WithValue(r.Context(), peerKey{}, 1000))
 		r.Host = c.host
 		if c.origin != "" {
 			r.Header.Set("Origin", c.origin)
@@ -45,6 +48,71 @@ func TestProtect(t *testing.T) {
 		if w.Code != c.want {
 			t.Errorf("%s: %d, want %d", c.name, w.Code, c.want)
 		}
+	}
+}
+
+func TestAllowed(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		uid  int
+		wsl  bool
+		want bool
+	}{
+		{"the user who started it", 1000, false, true},
+		{"root", 0, false, true},
+		{"another user with a den", 1001, false, true},
+		{"a stranger", 65534, true, false},
+		{"a connection that is gone", closedPeer, true, false},
+		{"a browser on Windows", unknownPeer, true, true},
+		{"unknown on Linux", unknownPeer, false, false},
+	} {
+		s := &server{uid: 1000, wsl: c.wsl, owners: map[int]bool{1001: true}}
+		r := httptest.NewRequest("GET", "/", nil)
+		if got := s.allowed(r.WithContext(context.WithValue(r.Context(), peerKey{}, c.uid))); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+}
+
+func TestFindPeer(t *testing.T) {
+	const table = `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:5208 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 11 1 0 100 0 0 10 0
+   1: 0100007F:5208 0100007F:C000 01 00000000:00000000 00:00000000 00000000     0        0 12 1 0 20 4 30 10 -1
+   2: 0100007F:C000 0100007F:5208 01 00000000:00000000 00:00000000 00000000  1001        0 13 1 0 20 4 30 10 -1
+   3: 0100007F:C001 0100007F:5208 06 00000000:00000000 03:00000000 00000000     0        0 0 3 0
+   4: 0100007F:C002 0100007F:5208 05 00000000:00000000 00:00000000 00000000  1001        0 14 1 0
+   5: 0000000000000000FFFF00000100007F:C003 0000000000000000FFFF00000100007F:5208 01 00000000:00000000 00:00000000 00000000  1002        0 15 1 0
+   6: 00000000000000000000000001000000:C004 00000000000000000000000001000000:5208 01 00000000:00000000 00:00000000 00000000  1003        0 16 1 0
+`
+	to := func(ip string, port int) *net.TCPAddr { return &net.TCPAddr{IP: net.ParseIP(ip), Port: port} }
+	for port, want := range map[int]int{0xC000: 1001, 0xC001: closedPeer, 0xC002: closedPeer, 0xC003: 1002, 0xC005: unknownPeer} {
+		if got := findPeer(bufio.NewScanner(strings.NewReader(table)), to("127.0.0.1", port), to("127.0.0.1", 21000)); got != want {
+			t.Errorf("port %x: %d, want %d", port, got, want)
+		}
+	}
+	if got := findPeer(bufio.NewScanner(strings.NewReader(table)), to("::1", 0xC004), to("::1", 21000)); got != 1003 {
+		t.Errorf("IPv6: %d", got)
+	}
+}
+
+// TestPeerOfRealConnection makes sure this kernel's table reads as expected.
+func TestPeerOfRealConnection(t *testing.T) {
+	got := make(chan any, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got <- r.Context().Value(peerKey{}) }))
+	srv.Config.ConnContext = withPeer
+	srv.Start()
+	defer srv.Close()
+	if _, err := http.Get(srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	if uid := <-got; uid != os.Getuid() {
+		t.Errorf("uid %v, want %d", uid, os.Getuid())
+	}
+}
+
+func TestNoProxy(t *testing.T) {
+	if denClient.Transport.(*http.Transport).Proxy != nil {
+		t.Error("requests to dens carry a token and must not go through a proxy")
 	}
 }
 
@@ -124,6 +192,80 @@ func TestForwarder(t *testing.T) {
 	l.Close()
 	if p = look(nil, "a"); !p[0].Original || p[0].Busy != "" {
 		t.Errorf("port is free again: %+v", p)
+	}
+}
+
+func newTestForwarder(t *testing.T) *forwarder {
+	f := newForwarder(filepath.Join(t.TempDir(), "ports.json"))
+	t.Cleanup(func() {
+		for _, l := range f.open {
+			l.close()
+		}
+	})
+	return f
+}
+
+// Browsers try ::1 first, so a program that has only that address counts.
+func TestPortTakenOnIPv6(t *testing.T) {
+	f, port := newTestForwarder(t), freePort(t)
+	l, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port))
+	if err != nil {
+		t.Skip("no IPv6 here")
+	}
+	defer l.Close()
+	f.use("a")
+	dens := []api.Den{oneDen("a", port)}
+	f.sync(dens, map[string]endpoint{"a": {"127.0.0.1", "x"}}, nil)
+	if p := dens[0].Services[0].Ports[0]; p.Original || p.Busy == "" || p.URL == "" {
+		t.Errorf("%+v", p)
+	}
+}
+
+// Every container of a test suite can publish another random port. They must not
+// use up the addresses, and must not take away those of fixed ports.
+func TestRandomPorts(t *testing.T) {
+	f := newTestForwarder(t)
+	ends := map[string]endpoint{"a": {"127.0.0.1", "x"}, "b": {"127.0.0.1", "x"}}
+	fixed := 0
+	for i := range 1100 {
+		dens := []api.Den{oneDen("a", 32768+i), oneDen("b", 5432)}
+		f.sync(dens, ends, nil)
+		if p := dens[0].Services[0].Ports[0]; p.HostPort == 0 || p.URL == "" {
+			t.Fatalf("port number %d: %+v", i, p)
+		}
+		if p := dens[1].Services[0].Ports[0]; fixed == 0 {
+			fixed = p.HostPort
+		} else if p.HostPort != fixed {
+			t.Fatalf("the address of b moved from %d to %d", fixed, p.HostPort)
+		}
+	}
+}
+
+func TestOriginalPortInOwnRange(t *testing.T) {
+	f := newTestForwarder(t)
+	ends := map[string]endpoint{"a": {"127.0.0.1", "x"}, "b": {"127.0.0.1", "x"}}
+	f.sync([]api.Den{oneDen("b", 80)}, ends, map[string]bool{"a": true})
+	taken := f.saved.Ports["b"]["80"]
+	f.use("a")
+	dens := []api.Den{oneDen("a", taken), oneDen("b", 80)}
+	f.sync(dens, ends, nil)
+	a, b := dens[0].Services[0].Ports[0], dens[1].Services[0].Ports[0]
+	if f.open[taken].target.den != "b" || b.HostPort != taken || a.Original || a.URL == b.URL || !strings.Contains(a.Busy, "den b") {
+		t.Errorf("a %+v\nb %+v", a, b)
+	}
+}
+
+func TestAddress(t *testing.T) {
+	for _, c := range []struct {
+		p    api.Port
+		want string
+	}{
+		{api.Port{Port: 3000, Target: 80}, "http://localhost:1"}, {api.Port{Port: 8443, Target: 443}, "https://localhost:1"},
+		{api.Port{Port: 8443}, "https://localhost:1"}, {api.Port{Port: 443, Target: 80}, "http://localhost:1"}, {api.Port{Port: 15432, Target: 5432}, "localhost:1"},
+	} {
+		if got := address(1, &c.p); got != c.want {
+			t.Errorf("%+v: %s, want %s", c.p, got, c.want)
+		}
 	}
 }
 

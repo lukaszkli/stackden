@@ -7,6 +7,11 @@ Start with `stackden doctor` for the machine and `stackden status` for a project
 Two stacks on the same Docker daemon want the same port. Bring them up with `stackden up`, each in its own directory. If
 the message comes from inside a den, two services of the same stack publish the same port.
 
+## address already in use for port 53
+
+In a den, port 53 belongs to the relay that gives containers your machine's DNS. Publish another number, for example
+`5353:53`.
+
 ## Port 3000 is used by another program on this machine
 
 `stackden status` prints this when something outside of stackden has the port. `ss -ltnp 'sport = :3000'` shows which
@@ -42,9 +47,15 @@ through stdin: `stackden exec 'cat > /tmp/dump.sql' < ~/dump.sql`.
 Containers and volumes belong to the old path. In the new place:
 
 ```
-stackden rm shop
 stackden up --name shop --adopt
 ```
+
+The den moves along with its databases, also if the directory has another name now.
+
+## this dashboard belongs to another user of this machine
+
+The dashboard answers root, the user who started it and users who have a den. Create one with `stackden up`, or list yours
+with `stackden ls`, which works without the dashboard.
 
 ## git push does not work in the den
 

@@ -50,12 +50,15 @@ stackden up --from shop           # or: a copy of den shop's databases
 ```
 
 Copying needs the source den stopped. `--pause-source` stops and restarts it; ask the user first.
+Run `git worktree` commands on the host only: a den sees no other worktrees and would prune them.
 
 ## When something is wrong
 
 - `stackden status` names the broken service and the next command.
 - `stackden logs SERVICE` shows a service's log, `stackden logs` the den's own.
 - `stackden doctor` checks the machine: disk space, Docker, limits.
+- After the project's directory was moved or renamed: `stackden up --name DEN --adopt` in the new place
+  keeps the databases.
 
 ## Ask the user first
 

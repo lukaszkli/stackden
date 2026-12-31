@@ -2,11 +2,18 @@
 // process running inside each den.
 package api
 
+import (
+	"fmt"
+	"slices"
+	"syscall"
+)
+
 // Labels and names. Every Docker object stackden creates carries LabelDen or
 // LabelRole, and nothing without them is ever modified.
 const (
 	LabelDen     = "stackden.den"
 	LabelDir     = "stackden.dir"
+	LabelProject = "stackden.project" // on volumes: the Compose project the data was made with
 	LabelSpec    = "stackden.spec"
 	LabelVersion = "stackden.version"
 	LabelRole    = "stackden.role"
@@ -70,13 +77,34 @@ type Inside struct {
 	Jobs      []Job     `json:"jobs"`
 	Memory    int64     `json:"memory"` // bytes in use, page cache excluded
 	Branch    string    `json:"branch,omitempty"`
+	DirID     string    `json:"dir_id,omitempty"` // see DirID
+}
+
+// Clone copies the parts the dashboard fills in.
+func (i Inside) Clone() Inside {
+	i.Processes = slices.Clone(i.Processes)
+	i.Services = slices.Clone(i.Services)
+	for n := range i.Services {
+		i.Services[n].Ports = slices.Clone(i.Services[n].Ports)
+	}
+	return i
+}
+
+// DirID identifies a directory itself rather than its path. A running den keeps
+// the directory it was started with, also when another one takes its place.
+func DirID(dir string) string {
+	var st syscall.Stat_t
+	if syscall.Stat(dir, &st) != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
 }
 
 // Den is one den as shown to people and agents.
 type Den struct {
 	Name     string `json:"name"`
 	Dir      string `json:"dir"`
-	State    string `json:"state"`              // running, starting, stopped, restarting
+	State    string `json:"state"`              // running, starting, stopping, stopped, restarting
 	Outdated bool   `json:"outdated,omitempty"` // runs an older image than the current one
 	Missing  bool   `json:"missing,omitempty"`  // its directory is gone
 	Error    string `json:"error,omitempty"`

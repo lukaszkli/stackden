@@ -10,6 +10,7 @@
 package test
 
 import (
+	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -90,6 +91,23 @@ func shop(t *testing.T, name string) string {
 	return dir
 }
 
+// restarting gives both services a restart policy.
+const restarting = `sed -i 's/^    image: postgres:17-alpine/&\n    restart: unless-stopped/; s/^    build: .*/&\n    restart: unless-stopped/' compose.yaml`
+
+// allUp waits until both services run, without `stackden up`.
+func allUp(t *testing.T, dir, when string) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+		s := look(t, dir)
+		if s.State == "running" && len(s.Services) == 2 && s.Services[0].State == "running" && s.Services[1].State == "running" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s, the stack did not return: %+v", when, s)
+		}
+	}
+}
+
 func purge(t *testing.T, dir, name string) {
 	t.Cleanup(func() { run(t, dir, "rm", "--purge", "--yes", name) })
 }
@@ -160,7 +178,9 @@ func orders(t *testing.T, dir string, want int) {
 
 func order(t *testing.T, dir string) {
 	t.Helper()
-	fetch(t, "POST", look(t, dir).url("web")+"/order")
+	if got := fetch(t, "POST", look(t, dir).url("web")+"/order"); got == "orders:" || got == "orders: 0" {
+		t.Fatalf("%s: the order was not saved: %q", filepath.Base(dir), got)
+	}
 }
 
 func TestMain(m *testing.M) {
@@ -246,10 +266,28 @@ func TestDataSurvives(t *testing.T) {
 		t.Errorf("home directory: %q", got)
 	}
 
-	ok(t, dir, "upgrade", "--memory", "2g")
-	if got := sh(t, dir, "docker inspect stackden-e2e-data --format '{{.HostConfig.Memory}}'"); got != "2147483648" {
-		t.Errorf("memory limit = %s", got)
+	limit := func(when string) {
+		t.Helper()
+		if got := sh(t, dir, "docker inspect stackden-e2e-data --format '{{.HostConfig.Memory}}'"); got != "2147483648" {
+			t.Errorf("memory limit %s = %s", when, got)
+		}
 	}
+	ok(t, dir, "upgrade", "--memory", "2g")
+	limit("after an upgrade")
+	orders(t, dir, 1)
+
+	// Docker refuses this limit. The den must be what it was.
+	fails(t, 1, "back as it was", dir, "upgrade", "--memory", "5m")
+	limit("after a failed upgrade")
+	allUp(t, dir, "after a failed upgrade")
+	orders(t, dir, 1)
+	if left := sh(t, dir, "docker ps -aq --filter name=stackden-e2e-data- | wc -l"); left != "0" {
+		t.Error("a failed upgrade left a container")
+	}
+
+	ok(t, dir, "rm")
+	ok(t, dir, "up")
+	limit("of a den made again")
 	orders(t, dir, 1)
 
 	fails(t, 2, "deletes all databases", dir, "rm", "--purge")
@@ -262,23 +300,108 @@ func TestDataSurvives(t *testing.T) {
 
 func TestStackReturns(t *testing.T) {
 	dir := shop(t, "e2e-return")
-	sh(t, dir, `sed -i 's/^    image: postgres:17-alpine/&\n    restart: unless-stopped/; s/^    build: .*/&\n    restart: unless-stopped/' compose.yaml`)
+	sh(t, dir, restarting)
 	ok(t, dir, "up")
 	order(t, dir)
 	for _, how := range []string{"docker restart -t 75 stackden-e2e-return", "docker kill stackden-e2e-return && docker start stackden-e2e-return"} {
 		sh(t, dir, how)
-		deadline := time.Now().Add(30 * time.Second)
-		for {
-			if s := look(t, dir); s.State == "running" && len(s.Services) == 2 && s.Services[0].State == "running" && s.Services[1].State == "running" {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("after `%s` the stack did not return: %+v", how, look(t, dir))
-			}
-			time.Sleep(time.Second)
-		}
+		allUp(t, dir, "after `"+how+"`")
 		orders(t, dir, 1)
 	}
+
+	// The directory is deleted and made again while the den runs.
+	sh(t, filepath.Dir(dir), "cp -r e2e-return new && rm -r e2e-return && mv new e2e-return && touch e2e-return/marker")
+	if out := ok(t, dir, "status"); !strings.Contains(out, "was replaced") {
+		t.Errorf("status of a replaced directory:\n%s", out)
+	}
+	ok(t, dir, "up")
+	ok(t, dir, "exec", "test -e marker")
+	orders(t, dir, 1)
+}
+
+// TestInterruptedCopy ends a copy at two moments. The source has to run again and
+// nothing may be left of the target.
+func TestInterruptedCopy(t *testing.T) {
+	src := shop(t, "e2e-cut")
+	ok(t, src, "up")
+	order(t, src)
+	orders(t, src, 1)
+	root := filepath.Dir(src)
+	one := filepath.Join(root, "e2e-cut-one")
+	sh(t, root, "cp -r e2e-cut e2e-cut-one")
+	purge(t, root, "e2e-cut-one")
+	for sig, moment := range map[syscall.Signal]string{syscall.SIGINT: "stopping den", syscall.SIGTERM: "copying the data"} {
+		cmd := exec.Command(*bin, "up", "--from", "e2e-cut", "--pause-source")
+		cmd.Dir = one
+		errs, err := cmd.StderrPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		lines := bufio.NewScanner(errs)
+		said := ""
+		for lines.Scan() {
+			said += lines.Text() + "\n"
+			if strings.Contains(lines.Text(), moment) {
+				_ = cmd.Process.Signal(sig)
+			}
+		}
+		if err := cmd.Wait(); err == nil {
+			t.Errorf("%v: the copy was not interrupted:\n%s", sig, said)
+		}
+		allUp(t, src, fmt.Sprintf("after %v during a copy", sig))
+		if left := sh(t, root, "docker volume ls -q --filter label=stackden.den=e2e-cut-one; docker ps -aq --filter label=stackden.copying=e2e-cut"); left != "" {
+			t.Errorf("%v: an interrupted copy left %s", sig, left)
+		}
+		orders(t, src, 1)
+	}
+}
+
+// TestCopies covers the ways in which data can seem to be lost: copies made at the
+// same time, dens made again on kept data, and projects that moved.
+func TestCopies(t *testing.T) {
+	src := shop(t, "e2e-src")
+	sh(t, src, restarting)
+	ok(t, src, "up")
+	order(t, src)
+	orders(t, src, 1)
+	root := filepath.Dir(src)
+	one, two := filepath.Join(root, "e2e-one"), filepath.Join(root, "e2e-two")
+	sh(t, root, "cp -r e2e-src e2e-one; cp -r e2e-src e2e-two")
+	purge(t, root, "e2e-one")
+	purge(t, root, "e2e-two")
+
+	done := make(chan result, 1)
+	go func() { done <- run(t, two, "up", "--from", "e2e-src", "--pause-source") }()
+	ok(t, one, "up", "--from", "e2e-src", "--pause-source")
+	if r := <-done; r.code != 0 {
+		t.Fatalf("the second copy: %s%s", r.out, r.err)
+	}
+	allUp(t, src, "after two copies")
+	orders(t, one, 1)
+	orders(t, two, 1)
+
+	ok(t, one, "stop")
+	ok(t, one, "start")
+	allUp(t, one, "after a restart of a copied den")
+
+	ok(t, one, "rm")
+	ok(t, one, "up")
+	orders(t, one, 1)
+
+	renamed, moved := filepath.Join(root, "e2e-renamed"), filepath.Join(root, "elsewhere", "e2e-two")
+	sh(t, root, "mkdir elsewhere; mv e2e-one e2e-renamed; mv e2e-two elsewhere/")
+	ok(t, renamed, "up", "--name", "e2e-one", "--adopt")
+	orders(t, renamed, 1)
+	fails(t, 1, "--name e2e-two --adopt", moved, "up")
+	ok(t, moved, "up", "--adopt")
+	orders(t, moved, 1)
+	ok(t, moved, "rm")
+	ok(t, moved, "up")
+	orders(t, moved, 1)
+	fails(t, 3, "no kept data", src+"/..", "up", "--name", "e2e-nothing", "--adopt")
 }
 
 func TestWorktree(t *testing.T) {
@@ -339,6 +462,51 @@ func TestExec(t *testing.T) {
 		t.Errorf("an interrupted command keeps running: %s", r.out)
 	}
 
+	// From a terminal into a pipe or a file, and without any terminal.
+	pty := func(command string) string {
+		return sh(t, dir, "timeout 20 script -qec "+fmt.Sprintf("%q", command)+" /dev/null </dev/null | tr -d '\\r'")
+	}
+	if got := pty(*bin + " exec echo hello | cat"); got != "hello" {
+		t.Errorf("exec into a pipe: %q", got)
+	}
+	pty(*bin + " exec 'echo hello; touch ran-pty' > /dev/null")
+	sh(t, dir, "test -e ran-pty")
+	sh(t, dir, *bin+" exec touch ran-null >/dev/null </dev/null && test -e ran-null")
+
+	// logs and jobs must not read what is meant for the next command.
+	if got := sh(t, dir, "printf 'a\nb\n' | while read -r x; do "+*bin+" job ls >/dev/null; echo $x; done"); got != "a\nb" {
+		t.Errorf("stackden job took the input of the loop: %q", got)
+	}
+	cmd = exec.Command(*bin, "job", "logs", "-f", "long")
+	ok(t, dir, "job", "start", "long", "sleep 4243")
+	cmd.Dir = dir
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	ended := make(chan error, 1)
+	go func() { ended <- cmd.Wait() }()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Error("job logs -f ignores SIGTERM")
+		_ = cmd.Process.Kill()
+	}
+	ok(t, dir, "job", "stop", "long")
+
+	// A quick job is over before anybody waits for it. That is not a failure.
+	ok(t, dir, "exec", `for i in $(seq 60); do stackden job start q true >/dev/null && stackden job wait q || exit 1; done`)
+	ok(t, dir, "job", "start", "bg", "sleep 4244 & exit 0")
+	ok(t, dir, "job", "wait", "bg")
+	ok(t, dir, "job", "stop", "bg")
+	if r := run(t, dir, "exec", "pgrep", "-x", "sleep"); r.code == 0 {
+		t.Errorf("a stopped job left a process: %s", r.out)
+	}
+	if got := ok(t, dir, "exec", "stackden up --no-stack --json | head -c 1"); got != "{" {
+		t.Errorf("up --json inside a den: %q", got)
+	}
+
 	ok(t, dir, "job", "start", "j", "echo one; sleep 2; echo two; exit 5")
 	fails(t, 124, "still running", dir, "job", "wait", "j", "-t", "1")
 	if r := run(t, dir, "job", "wait", "j"); r.code != 5 {
@@ -353,10 +521,41 @@ func TestExec(t *testing.T) {
 	ok(t, dir, "exec", "docker", "run", "--rm", "--memory", "64m", "alpine", "true")
 }
 
+func TestSameMoment(t *testing.T) {
+	dir := shop(t, "e2e-same")
+	done := make(chan result, 3)
+	for range cap(done) {
+		go func() { done <- run(t, dir, "up") }()
+	}
+	for range cap(done) {
+		if r := <-done; r.code != 0 {
+			t.Errorf("up: exit %d\n%s%s", r.code, r.out, r.err)
+		}
+	}
+	orders(t, dir, 0)
+
+	// Another user of the machine gets nothing from the dashboard.
+	url := strings.TrimSpace(ok(t, dir, "dash"))
+	stranger := `docker run --rm --network host --user 65534 --entrypoint curl "$(docker inspect stackden-dash --format '{{.Image}}')" -s -o /dev/null -w '%{http_code}' `
+	for _, path := range []string{"/", "/api/state", "/api/events", "/api/logs?den=e2e-same&container=e2e-same-web-1"} {
+		if got := sh(t, dir, stranger+"'"+url+path+"'"); got != "403" {
+			t.Errorf("a stranger asks for %s: %s", path, got)
+		}
+	}
+	if got := sh(t, dir, "curl -s -o /dev/null -w '%{http_code}' "+url+"/api/state"); got != "200" {
+		t.Errorf("the user's own request: %s", got)
+	}
+	// The name of a container cannot be used to reach other parts of the API.
+	if got := sh(t, dir, "curl -s '"+url+"/api/logs?den=e2e-same&container=e2e-same-db-1/json%3Fx='"); strings.Contains(got, "POSTGRES") {
+		t.Error("the log API gives away the environment of a container")
+	}
+}
+
 func TestTrust(t *testing.T) {
 	dir := shop(t, "e2e-trust")
 	sh(t, dir, `printf 'up = "touch up-ran"\nsetup = ["touch setup-ran"]\n' > stackden.toml`)
 	fails(t, 1, "touch setup-ran", dir, "up")
+	fails(t, 1, "cd "+dir+" && stackden trust --yes", filepath.Dir(dir), "up", dir)
 	if out := sh(t, dir, "ls; docker ps -aq --filter label=stackden.den=e2e-trust"); strings.Contains(out, "-ran") || strings.Contains(out, "\n\n") {
 		t.Errorf("something ran without approval: %s", out)
 	}
@@ -385,7 +584,7 @@ func TestHooks(t *testing.T) {
 		t.Errorf("a project without a den has no context: %+v", r)
 	}
 	ok(t, dir, "up", "--no-stack")
-	if r := hook("guard", "docker compose up"); r.code != 2 || !strings.Contains(r.err, "stackden exec docker compose up") {
+	if r := hook("guard", "docker compose up"); r.code != 2 || !strings.Contains(r.err, "stackden exec docker compose") {
 		t.Errorf("guard: %+v", r)
 	}
 	if r := hook("guard", "stackden exec docker compose up"); r != (result{}) {

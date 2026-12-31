@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -53,7 +55,7 @@ func (a *app) exec(args []string) error {
 	if err != nil {
 		return err
 	}
-	return a.attach(d, env, argv)
+	return a.attach(d, os.Stdin, env, argv)
 }
 
 // commandLine lets one quoted string use shell syntax.
@@ -78,21 +80,28 @@ func execArgs(d den.Den, dir string, opts, env, argv []string) []string {
 	if dir != d.Spec.Dir && !strings.HasPrefix(dir, d.Spec.Dir+"/") {
 		dir = d.Spec.Dir
 	}
-	args := append([]string{"exec", "--user", "dev", "--workdir", dir}, opts...)
+	// For uid 0, Docker would take the home directory of root.
+	args := append([]string{"exec", "--user", "dev", "--env", "HOME=/home/dev", "--workdir", dir}, opts...)
 	for _, e := range env {
 		args = append(args, "--env", e)
 	}
 	return append(append(args, d.ID), argv...)
 }
 
-// attach runs a command with the caller's terminal and returns its exit code.
-func (a *app) attach(d den.Den, env, argv []string) error {
+// attach runs a command as if it ran here: with the caller's terminal, signals and
+// exit code. Commands that read no input get nil for stdin, so that they do not
+// swallow what is meant for others.
+func (a *app) attach(d den.Den, stdin *os.File, env, argv []string) error {
 	wd, err := workingDir()
 	if err != nil {
 		return err
 	}
-	opts := []string{"--interactive"}
-	tty := isTerminal(os.Stdin) && isTerminal(os.Stdout)
+	var opts []string
+	if stdin != nil {
+		opts = append(opts, "--interactive")
+	}
+	fromTerminal := stdin != nil && isTerminal(stdin)
+	tty := fromTerminal && isTerminal(os.Stdout)
 	if tty {
 		opts = append(opts, "--tty")
 		for _, v := range []string{"TERM", "COLORTERM"} {
@@ -103,10 +112,13 @@ func (a *app) attach(d den.Den, env, argv []string) error {
 	}
 	id := strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + strconv.Itoa(os.Getpid())
 	cmd := a.docker(execArgs(d, wd, opts, env, append([]string{"stackden", "_run", id}, argv...))...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if !tty {
-		// Ctrl-C must not reach the docker client: it would leave while the command
-		// keeps running in the den. With a terminal, Docker passes the key along.
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if !fromTerminal {
+		// Keeps Ctrl-C away from the docker client, which would leave at once. It must
+		// stay in our group to read from a terminal, or the kernel stops it.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 	sig := make(chan os.Signal, 2)
@@ -117,19 +129,34 @@ func (a *app) attach(d den.Den, env, argv []string) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	for {
-		select {
-		case err := <-done:
-			return exitCode(err)
-		case s := <-sig:
-			if tty && s == syscall.SIGINT {
-				continue
-			}
-			go func() {
+	// Docker leaves a command running when its client goes away, so it is ended
+	// separately. With a full terminal, Docker passes Ctrl-C along itself.
+	var ending sync.WaitGroup
+	var once sync.Once
+	end := func(s os.Signal) {
+		if tty && s == syscall.SIGINT {
+			return
+		}
+		once.Do(func() {
+			ending.Go(func() {
 				kill := a.docker("exec", d.ID, "stackden", "_kill", id)
 				kill.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 				_ = kill.Run()
-			}()
+			})
+		})
+	}
+	for {
+		select {
+		case s := <-sig:
+			end(s)
+		case err := <-done:
+			select { // the client may have been faster than we are
+			case s := <-sig:
+				end(s)
+			default:
+			}
+			ending.Wait()
+			return exitCode(err)
 		}
 	}
 }
@@ -154,7 +181,7 @@ func (a *app) shell(args []string) error {
 	if err != nil {
 		return err
 	}
-	return a.attach(d, nil, []string{"bash", "--login"})
+	return a.attach(d, os.Stdin, nil, []string{"bash", "--login"})
 }
 
 func (a *app) logs(args []string) error {
@@ -198,7 +225,7 @@ func (a *app) logs(args []string) error {
 			if inDen() {
 				return a.show(exec.Command("docker", logArgs(*tail, *follow, s.Container)...))
 			}
-			return a.show(a.docker(append([]string{"exec", d.ID, "docker"}, logArgs(*tail, *follow, s.Container)...)...))
+			return a.attach(d, nil, nil, append([]string{"docker"}, logArgs(*tail, *follow, s.Container)...))
 		}
 		names = append(names, s.Name)
 	}
@@ -215,7 +242,16 @@ func logArgs(tail int, follow bool, container string) []string {
 
 func (a *app) show(cmd *exec.Cmd) error {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return exitCode(cmd.Run())
+	return exitCode(a.wait(cmd))
+}
+
+// wait runs a command and passes on a request to end.
+func (a *app) wait(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer context.AfterFunc(a.ctx, func() { _ = cmd.Process.Signal(syscall.SIGTERM) })()
+	return cmd.Wait()
 }
 
 const jobHelp = `Run long commands in the background of a den. They keep running when your
@@ -281,11 +317,7 @@ func (a *app) job(args []string) error {
 	if err != nil {
 		return err
 	}
-	wd, err := workingDir()
-	if err != nil {
-		return err
-	}
-	return a.show(a.docker(execArgs(d, wd, nil, nil, append([]string{"stackden", "_job"}, send...))...))
+	return a.attach(d, nil, nil, append([]string{"stackden", "_job"}, send...))
 }
 
 // jobInside carries out a job command prepared by job.

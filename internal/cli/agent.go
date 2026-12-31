@@ -33,7 +33,8 @@ func (a *app) trust(args []string) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Trusted(trustKey(dir)) {
+	key := approvalKey(dir)
+	if cfg.Trusted(key) {
 		fmt.Println("Nothing to approve.")
 		return nil
 	}
@@ -41,7 +42,7 @@ func (a *app) trust(args []string) error {
 	if !*yes && (!interactive() || !confirm("Allow this for the project?")) {
 		return problem{msg: "not approved", try: "stackden trust --yes"}
 	}
-	return cfg.Trust(trustKey(dir))
+	return cfg.Trust(key)
 }
 
 const skillPath = "agent/skills/stackden-docker-stacks/SKILL.md"
@@ -255,10 +256,19 @@ func objection(dens []den.Den, h guard.Hit) string {
 	} else {
 		return ""
 	}
+	was := "docker compose"
+	if filepath.Base(h.Args[0]) == "docker-compose" {
+		was = "docker-compose"
+	}
+	env := ""
+	if h.Env {
+		env = "\nVariables set in front of the command do not reach the den. Pass them like this: stackden exec -e NAME=VALUE docker compose"
+	}
+	// The command is not repeated here: without its quotes it could do something else.
 	return fmt.Sprintf(`Blocked by stackden: this project's stack runs in a den (%s), not on the host's Docker.
 On the host this command would work on a second, empty copy of the stack.%s
-Run instead: stackden exec %s
-If the user really wants it on the host, put STACKDEN_GUARD=off in front of the command.`, name, first, strings.Join(h.Args, " "))
+Run the same command line again with "stackden exec docker compose" in place of "%s". Leave the rest as it is.%s
+If the user really wants it on the host, put STACKDEN_GUARD=off in front of the command.`, name, first, was, env)
 }
 
 // mainDen finds the den of the main checkout a worktree belongs to.

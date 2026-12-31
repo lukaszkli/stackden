@@ -10,3 +10,5 @@ same path as on the user's machine.
 - You may install tools with `sudo apt-get update && sudo apt-get install -y NAME`. They are lost when the den is
   recreated, so add the ones the project needs to `setup` in its `stackden.toml`.
 - `docker compose down -v` deletes the databases. Ask the user first.
+- Leave `git worktree prune`, `remove` and `repair` to the host. Other worktrees are not mounted here, so git takes them
+  for deleted.

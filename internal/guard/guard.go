@@ -14,6 +14,7 @@ import (
 type Hit struct {
 	Dir  string   // directory the command would run in
 	Args []string // the command itself, for example docker compose up -d
+	Env  bool     // has variables in front of it, as in FOO=1 docker compose up
 }
 
 // harmless compose subcommands never reach a daemon or only print information
@@ -105,7 +106,11 @@ func (w *walker) call(c *syntax.CallExpr) {
 		}
 	}
 	args, known := literals(c.Args)
+	before := len(w.hits)
 	w.argv(args, known)
+	for i := range w.hits[before:] {
+		w.hits[before+i].Env = w.hits[before+i].Env || len(c.Assigns) > 0 && len(c.Args) > 0
+	}
 }
 
 // argv handles one command. known is how many leading words are plain text.

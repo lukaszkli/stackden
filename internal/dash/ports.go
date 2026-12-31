@@ -82,11 +82,34 @@ func (f *forwarder) save() {
 }
 
 // assign returns the fixed host port of a den's port, choosing one the first time.
-func (f *forwarder) assign(den string, port int) int {
-	key := strconv.Itoa(port)
-	if p := f.saved.Ports[den][key]; p != 0 {
+// want holds the host ports already given out in this round.
+func (f *forwarder) assign(den string, port int, want map[int]target) int {
+	if p := f.saved.Ports[den][strconv.Itoa(port)]; p != 0 {
 		return p
 	}
+	if p := f.choose(den, port); p != 0 {
+		return p
+	}
+	f.forgetRandom(want)
+	return f.choose(den, port)
+}
+
+// forgetRandom frees the host ports of containers that let Docker pick a port and
+// are gone. Test suites start hundreds of those, each with another number.
+func (f *forwarder) forgetRandom(want map[int]target) {
+	const firstRandom = 32768
+	for _, ports := range f.saved.Ports {
+		for key, host := range ports {
+			_, now := want[host]
+			if port, _ := strconv.Atoi(key); port >= firstRandom && f.open[host] == nil && !now {
+				delete(ports, key)
+			}
+		}
+	}
+}
+
+func (f *forwarder) choose(den string, port int) int {
+	key := strconv.Itoa(port)
 	used := map[int]bool{}
 	for _, ports := range f.saved.Ports {
 		for _, p := range ports {
@@ -108,12 +131,30 @@ func (f *forwarder) assign(den string, port int) int {
 }
 
 func free(port int) bool {
-	l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		return false
+	ls, err := listenBoth(port)
+	for _, l := range ls {
+		l.Close()
 	}
-	l.Close()
-	return true
+	return err == nil
+}
+
+// listenBoth opens a port on both loopback addresses. A program that has only one
+// of them counts as well: browsers try ::1 first for localhost and would end up
+// there. Machines without IPv6 get by with 127.0.0.1.
+func listenBoth(port int) ([]net.Listener, error) {
+	v4, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return nil, err
+	}
+	v6, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port))
+	if errors.Is(err, syscall.EADDRINUSE) {
+		v4.Close()
+		return nil, err
+	}
+	if err != nil {
+		return []net.Listener{v4}, nil
+	}
+	return []net.Listener{v4, v6}, nil
 }
 
 // sync opens and closes host ports so that they match the running dens, and
@@ -161,11 +202,14 @@ func (f *forwarder) sync(dens []api.Den, ends map[string]endpoint, kept map[stri
 	}
 
 	each(func(d *api.Den, p *api.Port) {
-		p.HostPort = f.assign(d.Name, p.Port)
-		if p.HostPort != 0 {
+		if p.HostPort = f.assign(d.Name, p.Port, want); p.HostPort != 0 {
 			want[p.HostPort] = target{d.Name, p.Port}
 		}
-		if d.Name == f.saved.Active {
+	})
+	each(func(d *api.Den, p *api.Port) {
+		// An original port can fall into stackden's own range. The fixed address of
+		// another den goes first.
+		if _, taken := want[p.Port]; d.Name == f.saved.Active && !taken {
 			want[p.Port] = target{d.Name, p.Port}
 		}
 	})
@@ -189,10 +233,14 @@ func (f *forwarder) sync(dens []api.Den, ends map[string]endpoint, kept map[stri
 		if d.Name != f.saved.Active {
 			return
 		}
-		if l := f.open[p.Port]; l != nil && l.err == "" {
-			p.Original, p.URL = true, address(p.Port, p)
-		} else if l != nil {
+		switch l := f.open[p.Port]; {
+		case l == nil:
+		case l.err != "":
 			p.Busy = l.err
+		case l.target != target{d.Name, p.Port}:
+			p.Busy = fmt.Sprintf("port %d is the fixed address of den %s", p.Port, l.target.den)
+		default:
+			p.Original, p.URL = true, address(p.Port, p)
 		}
 	})
 }
@@ -202,26 +250,29 @@ var notHTTP = map[int]bool{22: true, 25: true, 53: true, 587: true, 1025: true, 
 	4222: true, 5432: true, 5433: true, 5672: true, 6379: true, 6380: true, 7233: true, 7687: true, 9042: true, 9092: true, 11211: true, 27017: true}
 
 func address(host int, p *api.Port) string {
-	if notHTTP[p.Target] || p.Target == 0 && notHTTP[p.Port] {
+	port := p.Target
+	if port == 0 {
+		port = p.Port
+	}
+	switch {
+	case notHTTP[port]:
 		return fmt.Sprintf("localhost:%d", host)
+	case port == 443 || port == 8443:
+		return fmt.Sprintf("https://localhost:%d", host)
 	}
 	return fmt.Sprintf("http://localhost:%d", host)
 }
 
-// listen opens a host port on both loopback addresses.
+// listen opens a host port and passes its connections on.
 func (f *forwarder) listen(port int, t target) *listener {
 	l := &listener{target: t, conns: map[net.Conn]struct{}{}}
-	v4, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
+	var err error
+	if l.listeners, err = listenBoth(port); err != nil {
 		l.err = err.Error()
 		if errors.Is(err, syscall.EADDRINUSE) {
 			l.err = fmt.Sprintf("port %d is used by another program on this machine", port)
 		}
 		return l
-	}
-	l.listeners = append(l.listeners, v4)
-	if v6, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port)); err == nil {
-		l.listeners = append(l.listeners, v6)
 	}
 	for _, ln := range l.listeners {
 		go f.accept(ln, l)
@@ -314,11 +365,15 @@ func (f *forwarder) active() string {
 	return f.saved.Active
 }
 
+// denClient never uses a proxy. Docker passes the user's proxy settings to every
+// container, and a proxy can neither reach a den nor should it see the token.
+var denClient = &http.Client{Transport: &http.Transport{}}
+
 func callDen(ctx context.Context, e endpoint, method, path string, body io.Reader) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, "http://"+net.JoinHostPort(e.ip, strconv.Itoa(api.InsidePort))+path, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+e.token)
-	return http.DefaultClient.Do(req)
+	return denClient.Do(req)
 }

@@ -5,6 +5,14 @@ import (
 	"testing"
 )
 
+func TestFindSeesVariables(t *testing.T) {
+	for command, want := range map[string]bool{"FOO=1 docker compose up": true, "docker compose up": false, "FOO=1 bash -c 'docker compose up'": true, "FOO=1; docker compose up": false} {
+		if hits := Find(command, "/x"); len(hits) != 1 || hits[0].Env != want {
+			t.Errorf("%s: %+v", command, hits)
+		}
+	}
+}
+
 func TestFind(t *testing.T) {
 	const cwd = "/home/me/shop"
 	tests := []struct {

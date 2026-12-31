@@ -26,6 +26,7 @@ type view struct {
 	Dashboard string `json:"dashboard,omitempty"`
 
 	owner string // the den that owns the original ports, if any
+	away  bool   // commands need the den's name, because the user is elsewhere
 }
 
 // look collects the state of all dens, from the dashboard when it runs and from
@@ -75,7 +76,7 @@ func (a *app) view(name string) (view, error) {
 	for _, d := range st.Dens {
 		if d.Name == name {
 			d.Missing = missing(d.Dir)
-			return view{Den: d, Active: st.Active == name, Dashboard: url, owner: st.Active}, nil
+			return view{Den: d, Active: st.Active == name, Dashboard: url, owner: st.Active, away: !isHere(d.Dir)}, nil
 		}
 	}
 	return view{}, fmt.Errorf("den %q disappeared", name)
@@ -199,17 +200,30 @@ func broken(s api.Service) bool {
 		s.State == "exited" && serviceState(s) != "exited (0)"
 }
 
+// signalled reports whether a service was ended from outside, as in a shutdown.
+func signalled(s api.Service) bool {
+	state := serviceState(s)
+	return state == "exited (143)" || state == "exited (137)"
+}
+
 // hints says what is wrong or could be done next, most important first.
 func (v view) hints() []string {
 	var h []string
 	add := func(format string, args ...any) { h = append(h, fmt.Sprintf(format, args...)) }
+	up, name, of := "stackden up", "", ""
+	if v.away {
+		up, name, of = "stackden up "+quote(v.Dir), " "+v.Name, " --den "+v.Name
+	}
 	if v.Missing {
-		add("Its directory is gone. If you moved the project: stackden rm %s, then `stackden up --name %s --adopt` in the new place.", v.Name, v.Name)
+		add("Its directory is gone. If you moved the project, run this in the new place: stackden up --name %s --adopt", v.Name)
 		return h
 	}
 	switch v.State {
 	case "stopped":
-		add("The den is stopped. Start it and its stack: stackden up")
+		add("The den is stopped. Start it and its stack: %s", up)
+		return h
+	case "stopping":
+		add("The den is shutting down.")
 		return h
 	case "restarting":
 		add("The den keeps restarting. Its log: stackden logs --den %s", v.Name)
@@ -218,17 +232,26 @@ func (v view) hints() []string {
 		add("The den is starting. Ask again in a few seconds.")
 		return h
 	}
-	up, total := v.Counts()
-	if total == 0 {
-		add("No containers yet. Bring the stack up: stackden up")
-	} else if up == 0 {
-		add("The stack is down. Bring it up: stackden up")
-	} else {
-		for _, s := range v.Services {
-			if broken(s) {
-				add("%s is %s. Its log: stackden logs %s", s.Name, serviceState(s), s.Name)
-			}
+	if v.DirID != "" && !inDen() && v.DirID != api.DirID(v.Dir) {
+		add("Its directory was replaced since the den started, and the den still has the old one. Fix that: %s", up)
+	}
+	running, total := v.Counts()
+	restarting := false
+	for _, s := range v.Services {
+		// After a restart of the den, all services are down because of a signal. That
+		// is no reason to read their logs.
+		if broken(s) && (running > 0 || !signalled(s)) {
+			add("%s is %s. Its log: stackden logs%s %s", s.Name, serviceState(s), of, s.Name)
+			restarting = restarting || s.State == "restarting"
 		}
+	}
+	switch {
+	case total == 0 && !v.hasStack():
+		add("No compose file in the project directory. If it has another name, set `up` in %s: up = \"docker compose -f FILE up -d\"", config.FileName)
+	case total == 0:
+		add("No containers yet. Bring the stack up: %s", up)
+	case running == 0 && !restarting:
+		add("The stack is down. Bring it up: %s", up)
 	}
 	var shifted, busy []string
 	for _, p := range v.ports() {
@@ -250,12 +273,21 @@ func (v view) hints() []string {
 		if v.owner != "" {
 			owner = fmt.Sprintf("Den %q has", v.owner)
 		}
-		add("%s the original port numbers. Move them here: stackden use", owner)
+		add("%s the original port numbers. Move them here: stackden use%s", owner, name)
 	}
 	if v.Outdated {
-		add("The den runs an older image. When convenient: stackden upgrade")
+		add("The den runs an older image. When convenient: stackden upgrade%s", name)
 	}
 	return h
+}
+
+// hasStack reports whether `stackden up` has something to start.
+func (v view) hasStack() bool {
+	if config.ComposeFile(v.Dir) != "" {
+		return true
+	}
+	cfg, err := config.Load(v.Dir)
+	return err != nil || cfg.Up != ""
 }
 
 func (v view) ports() []api.Port {
@@ -284,7 +316,7 @@ func (a *app) list(args []string) error {
 	if err != nil {
 		return err
 	}
-	left, err := den.Leftovers(a.ctx, a.engine, dens)
+	left, err := a.leftovers(dens)
 	if err != nil {
 		return err
 	}
@@ -396,12 +428,4 @@ func (a *app) settle(name string, limit time.Duration) (view, error) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-}
-
-// projectName is the Compose project name of a den's stack.
-func projectName(d den.Den) string {
-	if d.Spec.Project != "" {
-		return d.Spec.Project
-	}
-	return config.ProjectName(d.Spec.Dir)
 }

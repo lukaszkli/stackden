@@ -5,14 +5,15 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -78,76 +79,75 @@ func (c Config) NeedsTrust() bool {
 func (c Config) Describe() string {
 	var b strings.Builder
 	for _, s := range c.Setup {
-		fmt.Fprintf(&b, "  setup: %s\n", s)
+		fmt.Fprintf(&b, "  setup: %s\n", visible(s))
 	}
 	if c.Up != "" {
-		fmt.Fprintf(&b, "  up:    %s\n", c.Up)
+		fmt.Fprintf(&b, "  up:    %s\n", visible(c.Up))
 	}
 	if c.Image != "" {
-		fmt.Fprintf(&b, "  image: %s\n", c.Image)
+		fmt.Fprintf(&b, "  image: %s\n", visible(c.Image))
 	}
 	return b.String()
 }
 
-func trustFile() string {
-	base := os.Getenv("XDG_STATE_HOME")
-	if base == "" {
-		home, _ := os.UserHomeDir()
-		base = filepath.Join(home, ".local", "state")
+// visible keeps terminal codes and line breaks in a command from hiding what the
+// user is asked to approve.
+func visible(s string) string {
+	if strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return strconv.Quote(s)
 	}
-	return filepath.Join(base, "stackden", "trusted.json")
-}
-
-func readTrust() map[string]string {
-	m := map[string]string{}
-	if raw, err := os.ReadFile(trustFile()); err == nil {
-		_ = json.Unmarshal(raw, &m)
-	}
-	return m
-}
-
-// Trusted reports whether this exact file content was approved for the project.
-// project is the main checkout, so all worktrees share one approval.
-func (c Config) Trusted(project string) bool {
-	return !c.NeedsTrust() || readTrust()[project] == c.Hash
-}
-
-// Trust records approval of the current file content.
-func (c Config) Trust(project string) error {
-	m := readTrust()
-	m[project] = c.Hash
-	raw, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	path := trustFile()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return s
 }
 
 var composeFiles = []string{"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
 
-// ComposeFile returns the compose file Docker would pick in dir, or "".
+// ComposeFile returns the compose file Docker would pick in dir, or "". When .env
+// lists files in COMPOSE_FILE, it is the first of them.
 func ComposeFile(dir string) string {
-	for _, f := range composeFiles {
-		p := filepath.Join(dir, f)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
+	names := composeFiles
+	if v := dotenv(dir, "COMPOSE_FILE"); v != "" {
+		sep := dotenv(dir, "COMPOSE_PATH_SEPARATOR")
+		if sep == "" {
+			sep = ":"
+		}
+		names = append(strings.Split(v, sep)[:1], composeFiles...)
+	}
+	for _, f := range names {
+		if !filepath.IsAbs(f) {
+			f = filepath.Join(dir, f)
+		}
+		if st, err := os.Stat(f); err == nil && !st.IsDir() {
+			return f
 		}
 	}
 	return ""
 }
 
-var (
-	topLevelName = regexp.MustCompile(`(?m)^name:`)
-	envName      = regexp.MustCompile(`(?m)^\s*(export\s+)?COMPOSE_PROJECT_NAME=`)
-)
+// dotenv reads one variable from the .env file in dir.
+func dotenv(dir, name string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, ".env"))
+	if err != nil {
+		return ""
+	}
+	value := ""
+	for line := range strings.Lines(string(raw)) {
+		line = strings.TrimPrefix(strings.TrimSpace(line), "export ")
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != name {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) > 1 && (v[0] == '"' || v[0] == '\'') && strings.IndexByte(v[1:], v[0]) >= 0 {
+			value = v[1 : 1+strings.IndexByte(v[1:], v[0])]
+			continue
+		}
+		v, _, _ = strings.Cut(v, " #")
+		value = strings.TrimSpace(v)
+	}
+	return value
+}
+
+var topLevelName = regexp.MustCompile(`(?m)^name:`)
 
 // NamesProject reports whether the project fixes its Compose project name itself,
 // in the compose file or in .env.
@@ -157,8 +157,7 @@ func NamesProject(dir string) bool {
 			return true
 		}
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, ".env"))
-	return err == nil && envName.Match(raw)
+	return dotenv(dir, "COMPOSE_PROJECT_NAME") != ""
 }
 
 var notProjectChar = regexp.MustCompile(`[^a-z0-9_-]`)

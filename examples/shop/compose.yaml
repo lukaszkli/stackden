@@ -17,7 +17,8 @@ services:
       POSTGRES_PASSWORD: shop
     volumes: ["orders:/var/lib/postgresql/data"]
     healthcheck:
-      test: ["CMD", "pg_isready", "--username", "shop"]
+      # With --host, because Postgres answers on its socket before it is set up.
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "shop"]
       interval: 2s
       retries: 15
 

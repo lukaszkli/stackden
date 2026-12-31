@@ -141,6 +141,7 @@ func (a *app) runDash(port int, image string) (dashboard, error) {
 		"--label", api.LabelVersion + "=" + a.version,
 		"--label", labelPort + "=" + strconv.Itoa(port),
 		"--env", "STACKDEN_PORT=" + strconv.Itoa(port),
+		"--env", "STACKDEN_UID=" + strconv.Itoa(os.Getuid()),
 		"--env", "STACKDEN_IMAGE_ID=" + image,
 		"--volume", a.engine.Socket + ":/var/run/docker.sock",
 		"--volume", api.Dashboard + ":/state"}

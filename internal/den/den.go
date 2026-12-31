@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/lukaszkli/stackden/internal/api"
+	"github.com/lukaszkli/stackden/internal/config"
 	"github.com/lukaszkli/stackden/internal/engine"
 	"github.com/lukaszkli/stackden/internal/gitinfo"
 )
@@ -42,6 +43,15 @@ type Spec struct {
 	GitEmail string `json:"git_email,omitempty"`
 }
 
+// ComposeProject is the project name Compose uses for the den's stack, unless the
+// compose file sets one itself. Volumes, and so databases, are named after it.
+func (s Spec) ComposeProject() string {
+	if s.Project != "" {
+		return s.Project
+	}
+	return config.ProjectName(s.Dir)
+}
+
 // Den is one den container on this machine.
 type Den struct {
 	Name    string
@@ -54,6 +64,11 @@ type Den struct {
 
 // Container is the name of the den's container.
 func Container(name string) string { return "stackden-" + name }
+
+// Helper containers. Den names have no capital letters, so these cannot be the
+// name of another den.
+func previous(name string) string { return Container(name) + "-PREVIOUS" }
+func copier(name string) string   { return Container(name) + "-COPY" }
 
 // DataVolume holds the den's /var/lib/docker: images, containers, databases.
 func DataVolume(name string) string { return "stackden-" + name + "-data" }
@@ -97,6 +112,9 @@ func List(ctx context.Context, e *engine.Client) ([]Den, error) {
 	dens := make([]Den, 0, len(cs))
 	for _, c := range cs {
 		d := Den{Name: c.Labels[api.LabelDen], ID: c.ID, ImageID: c.ImageID, State: c.State}
+		if c.Name() != Container(d.Name) {
+			continue // set aside while its replacement is made, see Recreate
+		}
 		if err := json.Unmarshal([]byte(c.Labels[api.LabelSpec]), &d.Spec); err != nil {
 			continue // not something this version of stackden made
 		}
@@ -140,12 +158,9 @@ func ForDir(dens []Den, dir string) (Den, bool) {
 	}
 }
 
-// DefaultName picks a name for a directory, avoiding names taken by others.
-func DefaultName(dir string, taken func(string) bool) string {
-	base := Slug(filepath.Base(dir))
-	if !taken(base) {
-		return base
-	}
+// UniqueName makes a second den of the same name possible. The same directory
+// always gets the same one.
+func UniqueName(base, dir string) string {
 	sum := sha256.Sum256([]byte(dir))
 	return base + "-" + hex.EncodeToString(sum[:2])
 }
@@ -161,8 +176,9 @@ func NewToken() string {
 
 // Leftover is data kept from a den whose container was removed.
 type Leftover struct {
-	Name string
-	Dir  string
+	Name    string `json:"name"`
+	Dir     string `json:"dir"`
+	Project string `json:"-"` // Compose project the data was made with
 }
 
 // Leftovers lists kept data without a den.
@@ -175,22 +191,26 @@ func Leftovers(ctx context.Context, e *engine.Client, dens []Den) ([]Leftover, e
 	for _, v := range vols {
 		name := v.Labels[api.LabelDen]
 		if _, ok := ByName(dens, name); !ok {
-			out = append(out, Leftover{Name: name, Dir: v.Labels[api.LabelDir]})
+			out = append(out, Leftover{Name: name, Dir: v.Labels[api.LabelDir], Project: v.Labels[api.LabelProject]})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
 
-// RunArgs builds the `docker run` arguments for a den.
-func RunArgs(name string, s Spec, imageRef, version string) ([]string, error) {
+// CreateArgs builds the `docker create` arguments for a den. The process list
+// shows arguments to every user of the machine, so the two that contain the token
+// are left to the caller: a label file on stdin and the variable's value.
+func CreateArgs(name string, s Spec, imageRef, version string) (args []string, labelFile string, err error) {
 	spec, err := json.Marshal(s)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	a := []string{"run", "--detach", "--pull=never",
+	a := []string{"create", "--pull=never",
 		"--name", Container(name), "--hostname", name,
-		"--privileged", "--init", "--restart", "unless-stopped",
+		// Docker can be configured to give containers the host's cgroups. The den's
+		// containers would then escape its memory limit.
+		"--privileged", "--cgroupns", "private", "--init", "--restart", "unless-stopped",
 		"--network", api.Network,
 		"--stop-timeout", fmt.Sprint(int(StopGrace.Seconds())),
 		// A limit of 0 is ignored when the kernel pipes core dumps to a program,
@@ -200,11 +220,11 @@ func RunArgs(name string, s Spec, imageRef, version string) ([]string, error) {
 		"--log-opt", "max-size=10m", "--log-opt", "max-file=2",
 		"--label", api.LabelDen + "=" + name,
 		"--label", api.LabelDir + "=" + s.Dir,
-		"--label", api.LabelSpec + "=" + string(spec),
+		"--label-file", "/dev/stdin",
 		"--label", api.LabelVersion + "=" + version,
 		"--env", api.EnvName + "=" + name,
 		"--env", api.EnvDir + "=" + s.Dir,
-		"--env", api.EnvToken + "=" + s.Token,
+		"--env", api.EnvToken,
 		"--env", fmt.Sprintf("STACKDEN_UID=%d", s.UID),
 		"--env", fmt.Sprintf("STACKDEN_GID=%d", s.GID),
 		"--volume", DataVolume(name) + ":/var/lib/docker",
@@ -229,16 +249,33 @@ func RunArgs(name string, s Spec, imageRef, version string) ([]string, error) {
 			a = append(a, "--gpus", "all")
 		}
 	}
-	return append(a, imageRef, "_init"), nil
+	return append(a, imageRef, "_init"), api.LabelSpec + "=" + string(spec) + "\n", nil
+}
+
+// ExposesHome reports whether a den with this directory mounted could change
+// everything the user has: it is the home directory or contains it.
+func ExposesHome(dir string) bool {
+	if dir == "/" {
+		return true
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(home); err == nil {
+		home = real
+	}
+	return home == dir || inside(home, dir)
 }
 
 // mounts lists the host paths a den needs, each mounted at the same path inside.
 // Usually that is one directory. A linked worktree also needs the git directory
 // it shares with its main checkout, and a subfolder of a repository needs the
-// whole checkout.
+// whole checkout. A repository that is the home directory itself (people keep
+// their dotfiles that way) stays outside.
 func mounts(dir string) []string {
 	want := []string{dir}
-	if r, ok := gitinfo.Find(dir); ok {
+	if r, ok := gitinfo.Find(dir); ok && !ExposesHome(r.Dir) {
 		want = append(want, r.Dir, r.CommonDir)
 	}
 	var out []string

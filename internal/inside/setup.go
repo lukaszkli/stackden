@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -41,14 +43,16 @@ func Setup(key, asUser string, commands []string) error {
 // Copy fills /dst with /src. The marker makes a den refuse data from a copy that
 // was interrupted.
 func Copy(src, dst string) error {
+	if err := checkSpace(src, dst); err != nil {
+		return err
+	}
 	marker := filepath.Join(dst, filepath.Base(copyMarker))
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		return err
 	}
-	cmd := exec.Command("cp", "--archive", src+"/.", dst+"/")
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return err
+	if out, err := exec.Command("cp", "--archive", src+"/.", dst+"/").CombinedOutput(); err != nil {
+		first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+		return fmt.Errorf("%v: %s", err, first)
 	}
 	if err := disableAutostart(dst); err != nil {
 		return err
@@ -56,21 +60,78 @@ func Copy(src, dst string) error {
 	return os.Remove(marker)
 }
 
-// disableAutostart keeps copied containers from starting on their own. They
-// still point at the original project directory; `docker compose up` replaces
-// them with containers for the new one and keeps their volumes.
+// checkSpace refuses a copy that would fill the disk, which all other containers
+// of the machine share.
+func checkSpace(src, dst string) error {
+	const reserve = 1 << 30
+	out, err := exec.Command("du", "--summarize", "--one-file-system", "--block-size=1", src).Output()
+	if err != nil {
+		return fmt.Errorf("cannot measure the data: %w", err)
+	}
+	text, _, _ := strings.Cut(string(out), "\t")
+	need, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		return err
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dst, &st); err != nil {
+		return err
+	}
+	if free := st.Bavail * uint64(st.Bsize); need+reserve > free {
+		return fmt.Errorf("not enough disk space: the data takes %d MB and %d MB are free", need>>20, free>>20)
+	}
+	return nil
+}
+
+// disableAutostart keeps copied containers from starting on their own, because
+// they still point at the original project directory. Compose recognises its
+// containers by a hash of their settings. Without it, `docker compose up` replaces
+// every one of them, with the new directory and the restart policy from the
+// compose file, and keeps their volumes.
 func disableAutostart(root string) error {
-	files, _ := filepath.Glob(filepath.Join(root, "containers", "*", "hostconfig.json"))
+	if err := rewrite(root, "hostconfig.json", func(cfg object) error {
+		cfg["RestartPolicy"] = json.RawMessage(`{"Name":"no","MaximumRetryCount":0}`)
+		return nil
+	}); err != nil {
+		return err
+	}
+	return rewrite(root, "config.v2.json", func(cfg object) error {
+		var config, labels object
+		if json.Unmarshal(cfg["Config"], &config) != nil || json.Unmarshal(config["Labels"], &labels) != nil {
+			return nil // a container without labels is not one of Compose's
+		}
+		const hash = "com.docker.compose.config-hash"
+		if _, ok := labels[hash]; !ok {
+			return nil
+		}
+		labels[hash] = json.RawMessage(`"copied"`)
+		var err error
+		if config["Labels"], err = json.Marshal(labels); err != nil {
+			return err
+		}
+		cfg["Config"], err = json.Marshal(config)
+		return err
+	})
+}
+
+type object = map[string]json.RawMessage
+
+// rewrite changes one of the files in which Docker keeps its containers. Fields
+// it does not touch stay as they are.
+func rewrite(root, name string, change func(object) error) error {
+	files, _ := filepath.Glob(filepath.Join(root, "containers", "*", name))
 	for _, f := range files {
 		raw, err := os.ReadFile(f)
 		if err != nil {
 			return err
 		}
-		var cfg map[string]json.RawMessage
+		var cfg object
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return fmt.Errorf("%s: %w", f, err)
 		}
-		cfg["RestartPolicy"] = json.RawMessage(`{"Name":"no","MaximumRetryCount":0}`)
+		if err := change(cfg); err != nil {
+			return fmt.Errorf("%s: %w", f, err)
+		}
 		if raw, err = json.Marshal(cfg); err != nil {
 			return err
 		}

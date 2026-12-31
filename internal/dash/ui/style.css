@@ -75,7 +75,7 @@ button {
   cursor: pointer;
 }
 button:hover { background: var(--hover); }
-button:disabled { color: var(--muted); cursor: default; background: transparent; }
+button[aria-disabled="true"] { color: var(--muted); cursor: default; background: transparent; }
 button.quiet { padding: 0; border: 0; color: var(--muted); text-decoration: underline; text-underline-offset: 0.2em; }
 button.quiet:hover { color: var(--text); background: transparent; }
 

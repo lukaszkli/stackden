@@ -8,7 +8,7 @@ Please report vulnerabilities through
 Dens are privileged containers. Code in a den can take over the machine if it tries to, and that is a known limit, not a
 vulnerability. These are:
 
-- a web page or another user of the machine controlling the dashboard or reading from it
+- a web page, or a user of the machine who has no den and no root access, controlling the dashboard or reading from it
 - a repository running commands through `stackden.toml` without approval
 - one den, or a container in it, reaching another den
 - ports that listen on more than localhost

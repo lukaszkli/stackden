@@ -164,27 +164,52 @@ func matchUser() error {
 	if err != nil {
 		return err
 	}
+	run := func(args ...string) error {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s: %s", args[0], out)
+		}
+		return nil
+	}
 	if uid != "" && u.Uid != uid {
-		if out, err := exec.Command("usermod", "--non-unique", "--uid", uid, "dev").CombinedOutput(); err != nil {
-			return fmt.Errorf("usermod: %s", out)
+		// usermod gives all files in the user's home to the new uid. When the host's
+		// user is called dev as well, the project is mounted below /home/dev, and its
+		// files must keep their owners. So the home is hidden from usermod.
+		if err := run("usermod", "--home", "/nonexistent", "dev"); err != nil {
+			return err
+		}
+		if err := run("usermod", "--non-unique", "--uid", uid, "dev"); err != nil {
+			return err
 		}
 	}
 	if gid != "" && u.Gid != gid {
-		if out, err := exec.Command("groupmod", "--non-unique", "--gid", gid, "dev").CombinedOutput(); err != nil {
-			return fmt.Errorf("groupmod: %s", out)
+		if err := run("groupmod", "--non-unique", "--gid", gid, "dev"); err != nil {
+			return err
 		}
 	}
 	if u, err = user.Lookup("dev"); err != nil {
 		return err
+	}
+	if u.HomeDir != home {
+		if err := run("usermod", "--home", home, "dev"); err != nil {
+			return err
+		}
 	}
 	st, err := os.Stat(home)
 	if err != nil {
 		return err
 	}
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok && (fmt.Sprint(sys.Uid) != u.Uid || fmt.Sprint(sys.Gid) != u.Gid) {
-		if out, err := exec.Command("chown", "--recursive", "--no-dereference", u.Uid+":"+u.Gid, home).CombinedOutput(); err != nil {
-			return fmt.Errorf("chown %s: %s", home, out)
+		// A second view of the home volume, which does not include what is mounted
+		// below it.
+		const view = runDir + "/home"
+		if err := os.MkdirAll(view, 0o700); err != nil {
+			return err
 		}
+		if err := syscall.Mount(home, view, "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("mount %s: %w", view, err)
+		}
+		defer func() { _ = syscall.Unmount(view, syscall.MNT_DETACH) }()
+		return run("chown", "--recursive", "--no-dereference", u.Uid+":"+u.Gid, view)
 	}
 	return nil
 }

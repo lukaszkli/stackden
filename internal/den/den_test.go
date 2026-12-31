@@ -87,6 +87,33 @@ func TestMounts(t *testing.T) {
 	}
 }
 
+func TestHomeStaysOutside(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	home, link := filepath.Join(root, "home", "me"), filepath.Join(root, "link")
+	project := filepath.Join(home, "work", "app")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "--quiet", home).CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	if err := os.Symlink(home, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{home, link} {
+		t.Setenv("HOME", h)
+		for dir, want := range map[string]bool{home: true, filepath.Dir(home): true, "/": true, project: false, home + "-2": false} {
+			if ExposesHome(dir) != want {
+				t.Errorf("HOME=%s: ExposesHome(%s) = %v", h, dir, !want)
+			}
+		}
+		// Dotfiles in git must not drag the whole home directory into a den.
+		if got := mounts(project); !slices.Equal(got, []string{project}) {
+			t.Errorf("HOME=%s: mounts = %v", h, got)
+		}
+	}
+}
+
 func TestBindQuotesPaths(t *testing.T) {
 	const path = `/home/me/a,readonly "b"`
 	fields, err := csv.NewReader(strings.NewReader(bind(path, path, false))).Read()
@@ -95,15 +122,21 @@ func TestBindQuotesPaths(t *testing.T) {
 	}
 }
 
-func TestRunArgs(t *testing.T) {
+func TestCreateArgs(t *testing.T) {
 	dir := t.TempDir()
-	args, err := RunArgs("shop", Spec{Dir: dir, Memory: "8g", Project: "p", UID: 1001, GID: 1001, Token: "t"}, "img", "1.0")
+	args, labels, err := CreateArgs("shop", Spec{Dir: dir, Memory: "8g", Project: "p", UID: 1001, GID: 1001, Token: "s3cret"}, "img", "1.0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "s3cret") {
+		t.Error("the token is visible in the process list")
+	}
+	if !strings.HasPrefix(labels, "stackden.spec={") || !strings.Contains(labels, "s3cret") || strings.Count(labels, "\n") != 1 {
+		t.Errorf("label file: %q", labels)
+	}
 	for _, want := range []string{"--name stackden-shop", "--memory 8g --memory-swap 8g", "STACKDEN_UID=1001", "COMPOSE_PROJECT_NAME=p",
-		"--restart unless-stopped", "--stop-timeout 75", "--ulimit core=1:1", "stackden-shop-data:/var/lib/docker"} {
+		"--restart unless-stopped", "--cgroupns private", "--stop-timeout 75", "--ulimit core=1:1", "stackden-shop-data:/var/lib/docker"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing %q in %s", want, joined)
 		}

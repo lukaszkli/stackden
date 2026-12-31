@@ -43,15 +43,30 @@ type server struct {
 	fw      *forwarder
 	version string
 	port    int
+	uid     int  // the user who started the dashboard
+	wsl     bool // connections can come from Windows
 	imageID string
 
 	mu      sync.Mutex
-	state   api.State
 	raw     []byte
 	changed chan struct{} // closed and replaced on every change
-	poll    sync.Mutex
-	told    map[string]string // den -> what it was last told
+	owners  map[int]bool  // users who have a den
+
+	poll sync.Mutex
+	told map[string]string // den -> what it was last told
+	last map[string]answer // den -> what it last said
 }
+
+// answer is the last state a den reported.
+type answer struct {
+	id     string // of the container
+	inside api.Inside
+	missed int // polls without an answer since then
+}
+
+// patience is how many polls in a row a den may miss before its ports close. A
+// machine under heavy load can take longer than usual to answer.
+const patience = 5
 
 // Run serves the dashboard until it fails.
 func Run(version string) error {
@@ -59,8 +74,14 @@ func Run(version string) error {
 	if err != nil {
 		return errors.New("STACKDEN_PORT is not set")
 	}
+	uid, err := strconv.Atoi(os.Getenv("STACKDEN_UID"))
+	if err != nil {
+		return errors.New("STACKDEN_UID is not set")
+	}
+	_, noWindows := os.Stat(WindowsMount)
 	s := &server{engine: engine.New("/var/run/docker.sock"), fw: newForwarder(filepath.Join(stateDir, "ports.json")),
-		version: version, port: port, imageID: os.Getenv("STACKDEN_IMAGE_ID"), changed: make(chan struct{}), told: map[string]string{}}
+		version: version, port: port, uid: uid, wsl: noWindows == nil, imageID: os.Getenv("STACKDEN_IMAGE_ID"),
+		changed: make(chan struct{}), told: map[string]string{}, last: map[string]answer{}}
 	l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return err
@@ -71,7 +92,7 @@ func Run(version string) error {
 			time.Sleep(pollEvery)
 		}
 	}()
-	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second, ConnContext: withPeer}
 	if v6, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port)); err == nil {
 		go func() { _ = srv.Serve(v6) }()
 	}
@@ -88,8 +109,16 @@ func (s *server) refresh() {
 	if err != nil {
 		return // keep showing the last known state
 	}
+	owners := map[int]bool{}
+	for _, d := range list {
+		owners[d.Spec.UID] = true
+	}
+	s.mu.Lock()
+	s.owners = owners
+	s.mu.Unlock()
 	dens := make([]api.Den, len(list))
 	ends := map[string]endpoint{}
+	last := map[string]answer{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for i, d := range list {
@@ -99,24 +128,25 @@ func (s *server) refresh() {
 		}
 		wg.Go(func() {
 			end := endpoint{d.IP, d.Spec.Token}
-			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			res, err := callDen(ctx, end, "GET", "/v1/state", nil)
-			if err != nil {
-				dens[i].State = "starting"
+			now := answer{id: d.ID}
+			state, err := askDen(ctx, end, &now.inside)
+			if errors.Is(err, context.DeadlineExceeded) {
+				if was := s.last[d.Name]; was.id == d.ID && was.missed < patience {
+					now, state = answer{d.ID, was.inside, was.missed + 1}, "running"
+				}
+			}
+			dens[i].State = state
+			if state != "running" {
 				return
 			}
-			defer res.Body.Close()
-			if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&dens[i].Inside) != nil {
-				dens[i].State = "starting"
-				return
-			}
+			dens[i].Inside = now.inside.Clone()
 			mu.Lock()
-			ends[d.Name] = end
+			ends[d.Name], last[d.Name] = end, now
 			mu.Unlock()
 		})
 	}
 	wg.Wait()
+	s.last = last
 	// A removed den keeps its host ports for as long as it keeps its data.
 	kept := map[string]bool{}
 	left, err := den.Leftovers(ctx, s.engine, list)
@@ -138,9 +168,29 @@ func (s *server) refresh() {
 	if bytes.Equal(raw, s.raw) {
 		return
 	}
-	s.state, s.raw = st, raw
+	s.raw = raw
 	close(s.changed)
 	s.changed = make(chan struct{})
+}
+
+// askDen reads what runs in a den and returns the den's own state.
+func askDen(ctx context.Context, end endpoint, in *api.Inside) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	res, err := callDen(ctx, end, "GET", "/v1/state", nil)
+	if err != nil {
+		return "starting", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		// The den answers but its Docker daemon does not. The API only starts after
+		// the daemon, so this is a den on its way down.
+		return "stopping", nil
+	}
+	if err := json.NewDecoder(res.Body).Decode(in); err != nil {
+		return "starting", err
+	}
+	return "running", nil
 }
 
 // tellDens sends each den its host addresses. An agent working inside a den needs
@@ -264,6 +314,9 @@ func (s *server) protect(next http.Handler) http.Handler {
 	hosts := map[string]bool{}
 	for _, h := range []string{"localhost", "127.0.0.1", "[::1]"} {
 		hosts[fmt.Sprintf("%s:%d", h, s.port)] = true
+		if s.port == 80 { // browsers leave it out
+			hosts[h] = true
+		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -271,6 +324,13 @@ func (s *server) protect(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-store")
+		if !s.allowed(r) {
+			s.refresh() // a user's first den can be newer than the last look
+			if !s.allowed(r) {
+				fail(w, http.StatusForbidden, errors.New("this dashboard belongs to another user of this machine"))
+				return
+			}
+		}
 		if !hosts[r.Host] {
 			fail(w, http.StatusForbidden, errors.New("unexpected Host header"))
 			return

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -290,11 +291,18 @@ func parse(f *flag.FlagSet, args []string, maxArgs int) ([]string, error) {
 }
 
 func parseFlags(f *flag.FlagSet, args []string) error {
+	help := f.Usage
+	f.Usage = func() {} // Parse prints the help for a wrong flag as well
 	err := f.Parse(args)
-	if err != nil && !errors.Is(err, flag.ErrHelp) {
+	f.Usage = help
+	if errors.Is(err, flag.ErrHelp) {
+		f.Usage()
+		return err
+	}
+	if err != nil {
 		return problem{msg: err.Error(), try: "stackden " + f.Name() + " --help", code: exitUsage}
 	}
-	return err
+	return nil
 }
 
 func workingDir() (string, error) {
@@ -354,14 +362,41 @@ func (a *app) running(name string) (den.Den, error) {
 	case "restarting":
 		return d, problem{msg: fmt.Sprintf("den %q keeps restarting", d.Name), try: "stackden logs --den " + d.Name, code: exitNotRunning}
 	}
-	return d, problem{msg: fmt.Sprintf("den %q is stopped", d.Name), try: "stackden up", code: exitNotRunning}
+	return d, problem{msg: fmt.Sprintf("den %q is stopped", d.Name), try: upCommand(d.Spec.Dir), code: exitNotRunning}
+}
+
+// upCommand is the `stackden up` for a project, as typed from where the user is.
+func upCommand(dir string) string {
+	if isHere(dir) {
+		return "stackden up"
+	}
+	return "stackden up " + quote(dir)
+}
+
+// isHere reports whether commands without a den's name mean the den of dir.
+func isHere(dir string) bool {
+	if inDen() {
+		return true
+	}
+	wd, err := workingDir()
+	return err == nil && (wd == dir || strings.HasPrefix(wd, strings.TrimSuffix(dir, "/")+"/"))
+}
+
+var plainWord = regexp.MustCompile(`^[a-zA-Z0-9_./:=@%+,-]+$`)
+
+// quote writes a word the way a shell needs it.
+func quote(s string) string {
+	if plainWord.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // projectDir picks the directory a new den is for: the closest one, up to the
 // root of the checkout, that has a compose file or a stackden.toml.
 func projectDir(dir string) string {
 	root := ""
-	if r, ok := gitinfo.Find(dir); ok {
+	if r, ok := gitinfo.Find(dir); ok && !den.ExposesHome(r.Dir) {
 		root = r.Dir
 	}
 	for d := dir; ; d = filepath.Dir(d) {

@@ -182,6 +182,7 @@ func exitCode(err error) int {
 // means no limit.
 func WaitJob(name string, limit time.Duration) (int, error) {
 	start := time.Now()
+	gone := 0
 	for {
 		j, err := readJob(name)
 		if err != nil {
@@ -190,7 +191,10 @@ func WaitJob(name string, limit time.Duration) (int, error) {
 		if j.Exit != nil {
 			return *j.Exit, nil
 		}
-		if !j.running() {
+		if j.running() {
+			gone = 0
+		} else if gone++; gone > 3 {
+			// Not at once: the exit code is written a moment after the process ends.
 			return 1, fmt.Errorf("job %q was cut off when the den stopped; its log is kept", name)
 		}
 		if limit > 0 && time.Since(start) > limit {
@@ -200,23 +204,33 @@ func WaitJob(name string, limit time.Duration) (int, error) {
 	}
 }
 
-// StopJob asks the job's whole process group to end, then forces it.
+// StopJob ends everything the job started, also what is left of a job whose first
+// process has ended, such as a server it put in the background.
 func StopJob(name string) error {
 	j, err := readJob(name)
 	if err != nil {
 		return err
 	}
-	if !j.running() || j.PID == 0 {
+	if j.Boot != bootID() || j.PID <= 1 || !groupAlive(j.PID) {
 		return fmt.Errorf("job %q is not running", name)
 	}
-	_ = syscall.Kill(-j.PID, syscall.SIGTERM)
-	for range 100 {
-		time.Sleep(100 * time.Millisecond)
-		if j, err = readJob(name); err != nil || !j.running() {
-			return err
+	return endGroup(j.PID, 10*time.Second)
+}
+
+func groupAlive(pid int) bool { return syscall.Kill(-pid, 0) != syscall.ESRCH }
+
+// endGroup asks a process group to end and forces it after a while.
+func endGroup(pid int, patience time.Duration) error {
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	for end := time.Now().Add(patience); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if !groupAlive(pid) {
+			return nil
 		}
 	}
-	return syscall.Kill(-j.PID, syscall.SIGKILL)
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+		return err
+	}
+	return nil
 }
 
 // PrintJobLog writes the last lines of the log and optionally follows it until
@@ -230,18 +244,12 @@ func PrintJobLog(w io.Writer, name string, tail int, follow bool) error {
 		return err
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(f)
-	if err != nil {
-		return err
+	if tail > 0 {
+		if err := seekTail(f, tail); err != nil {
+			return err
+		}
 	}
-	lines := strings.SplitAfter(string(raw), "\n")
-	if lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if tail > 0 && len(lines) > tail {
-		lines = lines[len(lines)-tail:]
-	}
-	if _, err := io.WriteString(w, strings.Join(lines, "")); err != nil || !follow {
+	if _, err := io.Copy(w, f); err != nil || !follow {
 		return err
 	}
 	for {
@@ -255,6 +263,34 @@ func PrintJobLog(w io.Writer, name string, tail int, follow bool) error {
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
+}
+
+// seekTail moves f to the start of its last n lines. Logs can be large, so it
+// reads backwards from the end.
+func seekTail(f *os.File, n int) error {
+	pos, err := f.Seek(0, io.SeekEnd)
+	if err != nil || pos == 0 {
+		return err
+	}
+	end, buf := pos, make([]byte, 64<<10)
+	for pos > 0 {
+		size := min(pos, int64(len(buf)))
+		pos -= size
+		if _, err := f.ReadAt(buf[:size], pos); err != nil {
+			return err
+		}
+		for i := size - 1; i >= 0; i-- {
+			if buf[i] != '\n' || pos+i == end-1 { // the last line's own end does not count
+				continue
+			}
+			if n--; n == 0 {
+				_, err := f.Seek(pos+i+1, io.SeekStart)
+				return err
+			}
+		}
+	}
+	_, err = f.Seek(0, io.SeekStart)
+	return err
 }
 
 // shellJoin prints a command the way it was typed.
@@ -295,12 +331,5 @@ func Kill(id string) error {
 	if err != nil || pid <= 1 {
 		return errors.New("bad pid")
 	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	for range 50 {
-		time.Sleep(100 * time.Millisecond)
-		if syscall.Kill(-pid, 0) == syscall.ESRCH {
-			return nil
-		}
-	}
-	return syscall.Kill(-pid, syscall.SIGKILL)
+	return endGroup(pid, 5*time.Second)
 }

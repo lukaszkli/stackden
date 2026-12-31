@@ -17,7 +17,8 @@ import (
 
 // Look collects what runs in this den.
 func Look(ctx context.Context, e *engine.Client) (api.Inside, error) {
-	in := api.Inside{Services: []api.Service{}, Processes: []api.Process{}, Jobs: Jobs(), Memory: memory()}
+	in := api.Inside{Services: []api.Service{}, Processes: []api.Process{}, Jobs: Jobs(), Memory: memory(),
+		DirID: api.DirID(os.Getenv(api.EnvDir))}
 	if r, ok := gitinfo.Find(os.Getenv(api.EnvDir)); ok {
 		in.Branch = r.Branch()
 	}

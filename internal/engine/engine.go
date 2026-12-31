@@ -235,6 +235,11 @@ func (c *Client) Start(ctx context.Context, id string) error {
 	return c.Do(ctx, "POST", "/containers/"+id+"/start", nil, nil, nil)
 }
 
+// Rename gives a container another name.
+func (c *Client) Rename(ctx context.Context, id, name string) error {
+	return c.Do(ctx, "POST", "/containers/"+id+"/rename", url.Values{"name": {name}}, nil, nil)
+}
+
 // Stop asks the container to stop and waits up to grace before it is killed.
 func (c *Client) Stop(ctx context.Context, id string, grace time.Duration) error {
 	q := url.Values{"t": {fmt.Sprint(int(grace.Seconds()))}}
@@ -243,6 +248,15 @@ func (c *Client) Stop(ctx context.Context, id string, grace time.Duration) error
 
 func (c *Client) Remove(ctx context.Context, id string) error {
 	return c.Do(ctx, "DELETE", "/containers/"+id, url.Values{"force": {"1"}, "v": {"1"}}, nil, nil)
+}
+
+// Label returns one label of a container, or ErrNotFound without the container.
+func (c *Client) Label(ctx context.Context, id, label string) (string, error) {
+	var out struct {
+		Config struct{ Labels map[string]string }
+	}
+	err := c.Do(ctx, "GET", "/containers/"+id+"/json", nil, nil, &out)
+	return out.Config.Labels[label], err
 }
 
 // State is the runtime state of one container.
@@ -278,7 +292,8 @@ func (c *Client) Logs(ctx context.Context, id string, tail int, since string) (s
 	if since != "" {
 		q.Set("since", since)
 	}
-	res, err := c.raw(ctx, "GET", "/containers/"+id+"/logs", q, nil)
+	// The name can come from a web request, so it must stay one path segment.
+	res, err := c.raw(ctx, "GET", "/containers/"+url.PathEscape(id)+"/logs", q, nil)
 	if err != nil {
 		return "", err
 	}

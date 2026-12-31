@@ -22,7 +22,8 @@ stackden up --from shop
 
 This copies the databases, images and build cache of den `shop` into the new one. After that they are independent. The
 source must be stopped during the copy; if it is running, add `--pause-source` and stackden stops it, copies, and starts
-it again with the same containers.
+it again with the same containers, also when you cancel. Several worktrees can start from the same den at once; the
+copies are made one after the other.
 
 `--from` only works for a new den. To replace the data of an existing one, delete it first with
 `stackden rm --purge shop-login`.
@@ -35,6 +36,8 @@ already has one. List other ignored files in [`stackden.toml`](configuration.md)
 ```toml
 copy = ["config/local.yaml", "certs"]
 ```
+
+Symbolic links are copied as links. One that leads out of the project does not work in a den, which sees the project only.
 
 ## Use the original ports
 
@@ -57,3 +60,6 @@ git worktree remove ../shop-login
 ```
 
 Without `--purge` the databases stay, and `stackden ls` keeps listing them.
+
+Run `git worktree` commands on the host. A den only sees its own worktree, so `git worktree list` in there calls all
+others "prunable", and `git worktree prune` would make git forget them.

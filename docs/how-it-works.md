@@ -19,14 +19,17 @@ binary.
 
 The project directory is mounted at its own path, so relative and absolute bind mounts in compose files work. A linked
 git worktree also gets the `.git` directory it shares with the main checkout. Nothing else of your home directory is
-visible. The user inside has your uid, so new files belong to you.
+visible, even if the home directory is a git repository itself. The user inside has your uid, so new files belong to you.
 
 ## Data
 
 Each den has two volumes: `stackden-NAME-data` for its Docker daemon (images, containers, databases) and
 `stackden-NAME-home` for logins, caches and shell history. Removing or upgrading a den replaces only the container. The
-volumes carry the project's path in a label, and stackden refuses to attach them to another directory unless you say
-`--adopt`.
+volumes carry the project's path and its Compose project name in labels. stackden refuses to attach them to another
+directory unless you say `--adopt`, and keeps the project name, because Compose names database volumes after it.
+
+An upgrade sets the old container aside until the new one works, and brings it back if it does not. Commands that change
+the same den wait for each other.
 
 ## Ports
 
@@ -45,8 +48,15 @@ extra care, Docker would switch them to 8.8.8.8 and names from a VPN would not r
 On stop, the den's Docker daemon stops its containers with their own grace periods and has 75 seconds for that. This is
 below the 90 seconds systemd gives Docker when the machine shuts down.
 
-## The dashboard and other web pages
+## Who can use the dashboard
 
 Any page in your browser can send requests to localhost. The dashboard checks the `Host` and `Origin` headers of every
-request, so other pages can neither read it nor use its buttons. It runs without Linux capabilities except the one for ports
-below 1024, but it can use your Docker socket, which it needs to start and stop dens.
+request, so other pages can neither read it nor use its buttons.
+
+Other users and services on the machine can connect to localhost as well. The kernel lists each local connection with the
+user who owns it, so the dashboard answers root, the user who started it and users who have a den, and refuses everybody
+else. This covers the dashboard only: the ports of your stacks are open to all local users, like any port that Docker
+publishes on localhost.
+
+The dashboard runs without Linux capabilities except the one for ports below 1024, but it can use your Docker socket, which
+it needs to start and stop dens.
