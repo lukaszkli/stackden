@@ -1,25 +1,36 @@
 # stackden
 
-**Give every coding agent its own copy of your whole stack.**
+**Every project and every branch gets its own localhost.**
 
-One agent builds the login page. A second one reviews a pull request. A third one chases a bug in the checkout. They work on
-the same project at the same moment, and each of them has the complete app running: web server, workers, database.
+One agent builds a new checkout for your shop. Another one reviews a pull request in the same shop. A third one fixes a bug
+in your blog. All three need a web server on port 3000 and a database on 5432, and all three have them, at the same time.
+Nobody waits, nobody changes a port, and nobody touches anyone else's data. You choose which one you see in your browser.
 
 ## The problem
 
-Your project runs on localhost, and there is only one localhost.
+There is only one localhost, and everything you work on wants it.
 
-- **Ports.** Start the project a second time and you get `Bind for 0.0.0.0:3000 failed: port is already allocated`. So the
-  second agent waits, or stops the first one's containers to get its own running.
-- **Changing the port doesn't really help.** The login redirect, the CORS settings and the frontend's API address still say
-  3000. You end up maintaining a second configuration, and sooner or later it lands in a commit.
-- **One database for everybody.** One agent runs a migration, and another one's tests fail for no reason it can see.
-- **You lose track.** Is the page you are looking at from the branch you think it is?
+**Different projects want the same ports.** The shop, the blog and the admin panel all start on 3000, with Postgres on 5432.
+To work on one, you stop another.
+
+**So do different versions of the same project.** An agent is busy with a feature and you want to look at a pull request. The
+second copy answers with `Bind for 0.0.0.0:3000 failed: port is already allocated`.
+
+**Other ports only move the trouble.** The login redirect, the CORS settings and the frontend's API address still say 3000. Now
+you maintain a second configuration, until it slips into a commit.
+
+**A shared database breaks things from a distance.** One agent runs a migration, and another one's tests start to fail for no
+reason it can see.
+
+With one project at a time, this is a nuisance. With several agents, it decides how many of them can work at once.
 
 ## With stackden
 
-Every copy of the project gets its own **den**: a container with a Docker daemon of its own. Inside, port 3000 is free, the
-database is private and your compose file runs exactly as it is. You sit in front of one browser and switch between them:
+Each copy of each project gets a **den**: a container with a Docker daemon of its own. In there port 3000 is free, the
+database is private, and your compose file runs exactly as it is.
+
+Outside, you switch between dens with one command. Here is one project in three versions; another project is simply one more
+line in the list:
 
 ```
 $ stackden ls
@@ -37,6 +48,7 @@ web       running   http://localhost:3000   3000
 ```
 
 Now `localhost:3000` shows the reviewer's version. One more command, or one click in the dashboard, and it shows yours again.
+The others keep running the whole time, each at an address of its own.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
@@ -45,13 +57,13 @@ Now `localhost:3000` shows the reviewer's version. One more command, or one clic
 
 ## When it comes in handy
 
-- **Several agents at once.** Give each one a git worktree and a den. They start, stop, rebuild and migrate whatever they
-  like without noticing each other.
-- **Reviewing while you work.** Open a colleague's branch, or an agent's, as a running app. Your own stack stays up.
-- **Trying something risky.** `stackden up --from shop` starts with a copy of your database. If the migration goes wrong,
-  throw the den away. The original never knew.
-- **Several projects a day.** They all want ports 3000 and 5432. They can all have them.
-- **Picking up where you left off.** Stop a den and its memory is free. Start it next week and the data is still there.
+- **Several projects side by side.** Shop, blog and admin panel stay up together, each on the ports it was written for.
+- **Several versions of one project.** One git worktree and one den per branch. Agents start, stop, rebuild and migrate
+  without noticing each other.
+- **Reviews that don't interrupt you.** Open a pull request as a running app while your own work stays where it is.
+- **Risky ideas.** `stackden up --from shop` starts with a copy of your database. If the migration goes wrong, throw the den
+  away. The original never knew.
+- **Coming back later.** Stop a den and its memory is free. Start it next week and the data is still there.
 
 ## Ready for agents
 
@@ -65,7 +77,7 @@ You don't have to explain any of this to your agent, or paste rules into every p
   and the URLs that work right now, so the link it gives you opens the right app.
 - **It is kept from starting the stack in the wrong place.** A `docker compose up` aimed at your host is stopped before it
   runs, and the agent gets the correct command back.
-- **It gets answers it can use.** Every error names the next command to try. There is `--json`, there are fixed exit codes, and
+- **It gets answers it can use.** Errors name the next command to try. There is `--json`, there are fixed exit codes, and
   output stays short unless something fails.
 - **Long builds and test runs survive.** `stackden job start test npm test` keeps going when the session ends, and keeps its
   log and exit code.
