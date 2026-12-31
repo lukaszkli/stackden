@@ -139,9 +139,76 @@ func TestLocateByIdentity(t *testing.T) {
 		mkdir(t, dir)
 		homes = []Home{{Name: "short", Dir: filepath.Join(root, "gone"), DirID: api.LastingID(dir)}}
 		os.Remove(dir)
+		time.Sleep(20 * time.Millisecond) // the clock of file systems ticks every few milliseconds
 		check("made again", mkdir(t, dir), "", Nowhere)
 		os.Remove(dir)
 	}
+
+	// A link leads from the old path to the new one.
+	rename(t, shop, old+"-2")
+	if err := os.Symlink(old+"-2", shop); err != nil {
+		t.Fatal(err)
+	}
+	homes = []Home{{Name: "next", Dir: shop, DirID: api.LastingID(old + "-2")}}
+	check("behind a link", old+"-2", "next", Moved)
+	if !homes[0].Away() {
+		t.Error("a link counts as the directory")
+	}
+}
+
+// TestLocateFolder has a project in a folder of a repository, which git deletes and
+// makes again when it switches branches.
+func TestLocateFolder(t *testing.T) {
+	main, _ := checkout(t)
+	api, web := mkdir(t, filepath.Join(main, "api")), filepath.Join(main, "web")
+	home := func(name, dir string) Home {
+		return Home{Name: name, Dir: dir, DirID: lasting(t, dir), Tree: TreeID(dir)}
+	}
+	check := func(when, dir string, place Place, homes ...Home) {
+		t.Helper()
+		if f := Locate(homes, dir); f.Place != place || place != Nowhere && f.Name != "api" {
+			t.Errorf("%s: den %q, %v; want %v", when, f.Name, f.Place, place)
+		}
+	}
+	remake := func(dir string) {
+		t.Helper()
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		mkdir(t, dir)
+	}
+	h := home("api", api)
+	if h.Remade() {
+		t.Error("nothing has happened yet")
+	}
+	remake(api)
+	check("made again", api, AtHome, h)
+	if h.Away() || !h.Remade() {
+		t.Errorf("made again: away %v, remade %v", h.Away(), h.Remade())
+	}
+	h = home("api", api)
+	rename(t, api, web)
+	check("renamed", web, Moved, h, Home{Name: "web", Dir: web, DirID: "1@1.0", Tree: TreeID(web)})
+	h = home("api", web)
+	rename(t, main, main+"-now")
+	remake(filepath.Join(main+"-now", "web"))
+	check("the repository was renamed, too", filepath.Join(main+"-now", "web"), Moved, h)
+	// Another clone has the same folder, but is not the same project.
+	if out, err := exec.Command("git", "clone", "--quiet", main+"-now", main).CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	mkdir(t, web)
+	check("cloned again", web, Replaced, h)
+}
+
+func lasting(t *testing.T, dir string) string {
+	t.Helper()
+	id := api.LastingID(dir)
+	if id == "" {
+		t.Skip("this file system does not know when a directory was made")
+	}
+	return id
 }
 
 func TestLocateKeptData(t *testing.T) {
@@ -156,6 +223,12 @@ func TestLocateKeptData(t *testing.T) {
 	}
 	if f := Locate([]Home{late, {Name: "den", Dir: dir}, early}, dir); f.Name != "den" || len(f.Rival) != 0 {
 		t.Errorf("a den goes before kept data: %+v", f)
+	}
+	// The den was here under another path, the data under this one.
+	id := lasting(t, dir)
+	moved := Home{Name: "den", Dir: dir + "-gone", DirID: id, Used: now.Add(time.Hour)}
+	if f := Locate([]Home{moved, {Name: "late", Dir: dir, DirID: id, Kept: true, Used: now}}, dir); f.Name != "late" {
+		t.Errorf("a den that was somewhere else goes before the data made here: %+v", f)
 	}
 }
 

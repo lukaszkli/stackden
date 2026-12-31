@@ -2,6 +2,7 @@ package inside
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -57,9 +58,6 @@ func Copy(src, dst string) error {
 		first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
 		return fmt.Errorf("%v: %s", err, first)
 	}
-	if err := disableAutostart(dst); err != nil {
-		return err
-	}
 	return os.Remove(marker)
 }
 
@@ -86,8 +84,8 @@ func checkSpace(src, dst string) error {
 	return nil
 }
 
-// disableAutostart keeps copied containers from starting on their own, because
-// they still point at the original project directory. Compose recognises its
+// disableAutostart keeps containers from starting on their own that were made for
+// another project directory and still point at that one. Compose recognises its
 // containers by a hash of their settings. Without it, `docker compose up` replaces
 // every one of them, with the new directory and the restart policy from the
 // compose file, and keeps their volumes.
@@ -107,7 +105,7 @@ func disableAutostart(root string) error {
 		if _, ok := labels[hash]; !ok {
 			return nil
 		}
-		labels[hash] = json.RawMessage(`"copied"`)
+		labels[hash] = json.RawMessage(`"moved"`)
 		var err error
 		if config["Labels"], err = json.Marshal(labels); err != nil {
 			return err
@@ -129,8 +127,8 @@ func rewrite(root, name string, change func(object) error) error {
 			return err
 		}
 		var cfg object
-		if err := json.Unmarshal(raw, &cfg); err != nil {
-			return fmt.Errorf("%s: %w", f, err)
+		if json.Unmarshal(raw, &cfg) != nil {
+			continue // Docker does not load such a container either
 		}
 		if err := change(cfg); err != nil {
 			return fmt.Errorf("%s: %w", f, err)
@@ -138,9 +136,24 @@ func rewrite(root, name string, change func(object) error) error {
 		if raw, err = json.Marshal(cfg); err != nil {
 			return err
 		}
-		if err := os.WriteFile(f, raw, 0o600); err != nil {
+		if err := replaceFile(f, raw, 0o600); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// replaceFile writes a file that is complete whenever somebody reads it, also after
+// a crash.
+func replaceFile(path string, raw []byte, mode os.FileMode) error {
+	tmp := path + ".stackden-new"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(raw)
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

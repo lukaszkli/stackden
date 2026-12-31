@@ -46,4 +46,6 @@ you mean, for example `Bash(stackden exec docker compose ps)` and `Bash(stackden
 - Exit codes: 0 success, 2 wrong usage, 3 no den for this directory, 4 den not running, 1 anything else. `exec` and
   `job wait` return the code of the command they ran. `job wait` adds 124 when the time is up and 125 when there is no such
   job or the den stopped before the job was done.
+- After Ctrl-C or another signal, the exit code is never 0, so `stackden exec ... && next` stops. It is 130 for Ctrl-C and 143
+  for SIGTERM, unless the command itself ended with another code.
 - Errors go to stderr with a line `try: ...` that names the next step.

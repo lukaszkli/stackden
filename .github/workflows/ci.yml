@@ -29,7 +29,12 @@ jobs:
       fail-fast: false
       matrix:
         docker: ["28.5.2", "29.10.2"]
-    name: e2e (Docker ${{ matrix.docker }})
+        tests: [copies, moves, data, others]
+    name: e2e ${{ matrix.tests }} (Docker ${{ matrix.docker }})
+    env: # a test that is in none of these lists runs with the others
+      copies: ^Test(Copies|TwoCopies|InterruptedCopy|Worktree)$
+      moves: ^Test(Places|MovedNames|MovedRepository|Layouts)$
+      data: ^Test(DataSurvives|StackReturns|TwoStacks|Folders)$
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -38,4 +43,11 @@ jobs:
         with: { version: "v${{ matrix.docker }}" }
       - run: CGO_ENABLED=0 go build -o stackden .
       - run: ./stackden doctor && ./stackden build
-      - run: go test -tags e2e -v -timeout 15m ./test -bin "$PWD/stackden"
+      - run: docker pull postgres:17-alpine # dens copy it from here instead of downloading it each time
+      - name: Run the tests
+        run: |
+          pick=(-run "${!GROUP}")
+          if [ "$GROUP" = others ]; then pick=(-skip "$copies|$moves|$data"); fi
+          go test -tags e2e -v -timeout 10m "${pick[@]}" ./test -bin "$PWD/stackden"
+        env:
+          GROUP: ${{ matrix.tests }}

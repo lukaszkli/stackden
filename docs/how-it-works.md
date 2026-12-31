@@ -21,6 +21,15 @@ The project directory is mounted at its own path, so relative and absolute bind 
 git worktree also gets the `.git` directory it shares with the main checkout. Nothing else of your home directory is
 visible, even if the home directory is a git repository itself. The user inside has your uid, so new files belong to you.
 
+## Which den a directory uses
+
+Commands use the den of the directory you are in, or of the closest one above it. If there is none, `stackden up` makes one
+for the closest directory with a compose file or a `stackden.toml`, up to the root of the git repository. A folder that only
+holds the compose file of a project above it belongs to that project.
+
+A project inside another one that has a den uses that den, and `stackden up` says so. `stackden up --name api` gives it one
+of its own. A linked worktree never uses the den of the main checkout.
+
 ## Data
 
 Each den has two volumes: `stackden-NAME-data` for its Docker daemon (images, containers, databases) and
@@ -28,12 +37,17 @@ Each den has two volumes: `stackden-NAME-data` for its Docker daemon (images, co
 
 A den belongs to a directory, not to a path. stackden notes the directory's inode number and the time it was made. If you
 rename the project, its den comes along, and another project that you put at the old path does not get its databases. Where
-the file system does not record that time, as on Windows drives in WSL, stackden goes by the path.
+the file system does not record that time, as on Windows drives in WSL, stackden goes by the path. For a folder of a git
+repository, its place in the repository counts as well, because git deletes such folders and makes them again when you
+switch branches.
 
 Compose names database volumes after its project, which usually has the name of the directory. A copy or a renamed project
-is in another directory and still has to find its volumes. In such a den, `docker compose` gets the earlier project name,
-but only for the stack of the project directory. A second stack in a subfolder and commands with `-p` keep their own names.
-`stackden exec printenv STACKDEN_PROJECT` shows the name, if there is one.
+is in another directory and still has to find its volumes. So each den keeps a list of the stacks that ran in it, next to
+their data, and `docker compose` in the den gives every stack the name it had before. A name from `-p`, from the environment
+of the command or from the compose file always wins. `stackden exec docker compose ls --all` shows the names.
+
+Containers remember the directory they were made for. After a copy or a move they do not start on their own any more, and the
+next `stackden up` replaces them.
 
 An upgrade sets the old container aside until the new one works, and brings it back if it does not. Commands that change
 the same den wait for each other.

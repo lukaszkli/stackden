@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -124,21 +125,46 @@ func (a *app) attach(d den.Den, stdin *os.File, env, argv []string) error {
 	}
 	id := runID()
 	cmd := a.docker(execArgs(d, wd, opts, env, append([]string{"stackden", "_run", id}, argv...))...)
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if !fromTerminal && !isTerminal(os.Stdout) {
-		// Keeps Ctrl-C away from the docker client, which would leave at once. With a
-		// terminal it stays in our group: it could not read from it otherwise, and
-		// Ctrl-Z would stop us but not its output.
+	if tty {
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, os.Stdout, os.Stderr
+	} else {
+		// In a group of its own, the docker client does not get Ctrl-C. It would leave at
+		// once, with exit code 0 and without the last output of the command.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Stdout, cmd.Stderr = outputs()
+		if fromTerminal {
+			in, err := cmd.StdinPipe()
+			if err != nil {
+				return err
+			}
+			go func() { _, _ = io.Copy(in, stdin); in.Close() }()
+		} else if stdin != nil {
+			cmd.Stdin = stdin
+		}
 	}
 	sig, err := a.supervise(d, id, cmd, tty)
-	if sig != 0 && signalOf(err) != 0 {
-		return exitStatus(128 + int(sig)) // the client did not live to report the exit code
+	if sig != 0 && (err == nil || signalOf(err) != 0) {
+		return exitStatus(128 + int(sig)) // scripts go on after a 0, even after Ctrl-C
 	}
 	return exitCode(err)
+}
+
+// outputs returns stdout and stderr for a docker client in a group of its own. On a
+// terminal, its output goes through this process: what the client writes itself would
+// go on after Ctrl-Z.
+func outputs() (stdout, stderr io.Writer) {
+	type relay struct{ io.Writer }
+	stdout, stderr = os.Stdout, os.Stderr
+	if isTerminal(os.Stdout) {
+		stdout = relay{os.Stdout}
+	}
+	if isTerminal(os.Stderr) {
+		stderr = relay{os.Stderr}
+		if isTerminal(os.Stdout) {
+			stderr = stdout // one pipe for both keeps the lines in order
+		}
+	}
+	return stdout, stderr
 }
 
 // runID names a command for `stackden _run` in a den.
@@ -210,9 +236,9 @@ func (a *app) supervise(d den.Den, id string, cmd *exec.Cmd, tty bool) (first sy
 				heard(s)
 			default:
 			}
-			// Killed by a signal, the client says nothing about the command. That is how
+			// Ended by a signal, the client says nothing about the command. That is how
 			// `stackden exec CMD | head` ends.
-			if signalOf(err) != 0 && first == 0 {
+			if first == 0 && endedBySignal(err) {
 				send("PIPE")
 			}
 		}
@@ -229,6 +255,21 @@ func exitCode(err error) error {
 		return err
 	}
 	return exitStatus(ee.ExitCode())
+}
+
+// endedBySignal reports whether a signal ended the docker client. It handles most of
+// them itself and leaves with an exit code. A command can have the same one, but then
+// there is nothing left to end.
+func endedBySignal(err error) bool {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	switch syscall.Signal(ee.ExitCode() - 128) {
+	case syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM:
+		return true
+	}
+	return signalOf(err) != 0
 }
 
 // signalOf returns the signal that ended a command, or 0.
@@ -251,6 +292,7 @@ func (a *app) shell(args []string) error {
 	if err != nil {
 		return err
 	}
+	inScriptBackground = false // nobody does that with a shell; it is a wrapper that ignores Ctrl-C
 	return a.attach(d, os.Stdin, nil, []string{"bash", "--login"})
 }
 
@@ -322,8 +364,8 @@ func (a *app) wait(cmd *exec.Cmd) error {
 	}
 	defer context.AfterFunc(a.ctx, func() { _ = cmd.Process.Signal(syscall.SIGTERM) })()
 	err := cmd.Wait()
-	if a.ctx.Err() != nil {
-		return exitStatus(128 + int(syscall.SIGTERM)) // however the command took it
+	if s := a.signal(); s != 0 {
+		return exitStatus(128 + int(s)) // however the command took it
 	}
 	return err
 }

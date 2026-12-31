@@ -3,7 +3,7 @@
 // Package test drives the stackden binary against a real Docker daemon:
 //
 //	go build -o stackden . && ./stackden build
-//	go test -tags e2e ./test -bin "$PWD/stackden"
+//	go test -tags e2e -timeout 30m ./test -bin "$PWD/stackden"
 //
 // It creates dens named e2e-* and deletes them again. Other containers and
 // volumes are listed before and after, and must be the same.
@@ -477,6 +477,165 @@ func TestTwoStacks(t *testing.T) {
 	orders(t, moved, 1)
 }
 
+// sleeper is a service without a program of its own.
+const sleeper = `
+    image: postgres:17-alpine
+    entrypoint: sleep infinity
+    init: true
+`
+
+// files makes a new git repository in dir with the given files.
+func files(t *testing.T, dir string, contents map[string]string) {
+	t.Helper()
+	for name, text := range contents {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sh(t, dir, "git init -q -b main && git add -A && git -c user.name=t -c user.email=t@example.com commit -qm first")
+}
+
+// TestMovedNames moves and copies a project with two stacks: one that has its name from
+// an env file, and one that is named after the directory, although another compose file
+// there has a name. One of them mounts a file, so its container has to be made again.
+func TestMovedNames(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	code := filepath.Join(root, "code")
+	dir := filepath.Join(code, "e2e-names")
+	files(t, dir, map[string]string{
+		"compose.yaml": "name: other\nservices:\n  a:" + sleeper + "    restart: unless-stopped\n    volumes: [\"notes:/notes\"]\n    secrets: [pw]\nvolumes: { notes: }\nsecrets: { pw: { file: ./pw.txt } }\n",
+		"dev.yaml":     "services:\n  b:" + sleeper + "    volumes: [\"notes:/notes\"]\nvolumes: { notes: }\n",
+		"pw.txt":       "secret\n",
+		".env.dev":     "COMPOSE_PROJECT_NAME=eshop\n",
+		"stackden.toml": `up = "docker compose --env-file .env.dev up -d --wait && docker compose -f dev.yaml up -d --wait"
+`,
+	})
+	purge(t, root, "e2e-names")
+	purge(t, root, "e2e-names-copy")
+	const a, b = "docker compose --env-file .env.dev exec -T a ", "docker compose -f dev.yaml exec -T b "
+	check := func(when, dir string) {
+		t.Helper()
+		ok(t, dir, "trust", "--yes")
+		ok(t, dir, "up")
+		if got := ok(t, dir, "exec", a+"cat /notes/x /run/secrets/pw && "+b+"cat /notes/x"); got != "one\nsecret\ntwo\n" {
+			t.Errorf("%s: %q", when, got)
+		}
+		if got := ok(t, dir, "exec", "docker volume ls -q | grep _notes | sort | paste -sd ' '"); got != "e2e-names_notes eshop_notes\n" {
+			t.Errorf("%s: volumes %s", when, got)
+		}
+	}
+	ok(t, dir, "trust", "--yes")
+	ok(t, dir, "up")
+	ok(t, dir, "exec", a+"sh -c 'echo one > /notes/x' && "+b+"sh -c 'echo two > /notes/x'")
+	check("at first", dir)
+
+	moved := filepath.Join(code, "e2e-names-now")
+	sh(t, code, "mv e2e-names e2e-names-now")
+	check("after a move", moved)
+	// Now there is no container left that knows the names.
+	ok(t, moved, "exec", "docker compose --env-file .env.dev down && docker compose -f dev.yaml down")
+	ok(t, moved, "rm")
+	sh(t, root, "mv code src && ln -s src code && mv src/e2e-names-now src/e2e-names-last")
+	last := filepath.Join(root, "src", "e2e-names-last")
+	check("after a second move, without containers", last)
+
+	// The directory above is moved, and a link leads there from the old place.
+	sh(t, root, "rm code && mv src code && ln -s code src")
+	fails(t, 3, "moved here", filepath.Join(root, "src", "e2e-names-last"), "exec", "true")
+	check("behind a link", filepath.Join(root, "src", "e2e-names-last"))
+	if s := look(t, filepath.Join(code, "e2e-names-last")); s.Name != "e2e-names" {
+		t.Errorf("behind a link, the project got the den %s", s.Name)
+	}
+
+	copied := filepath.Join(root, "e2e-names-copy")
+	sh(t, root, "cp -r code/e2e-names-last e2e-names-copy")
+	ok(t, copied, "trust", "--yes")
+	ok(t, copied, "up", "--from", "e2e-names", "--pause-source")
+	check("a copy", copied)
+}
+
+// TestFolders has projects in folders of one repository.
+func TestFolders(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	repo := filepath.Join(root, "e2e-mono")
+	service := "services:\n  a:" + sleeper + "    restart: unless-stopped\n    volumes: [\"notes:/notes\", \"./seed:/seed\"]\nvolumes: { notes: }\n"
+	files(t, repo, map[string]string{
+		"deploy/compose.yaml":     service,
+		"deploy/seed/a.txt":       "deploy\n",
+		"e2e-back/compose.yaml":   service,
+		"e2e-back/seed/a.txt":     "back\n",
+		"e2e-inner/compose.yaml":  service,
+		"e2e-inner/seed/a.txt":    "inner\n",
+		"e2e-inner/src/README.md": "",
+		".env":                    "COMPOSE_FILE=deploy/compose.yaml\n",
+	})
+	for _, name := range []string{"e2e-mono", "e2e-back", "e2e-inner"} {
+		purge(t, root, name)
+	}
+	notes := func(when, dir, want string) {
+		t.Helper()
+		if got := ok(t, dir, "exec", "docker compose exec -T a cat /notes/x /seed/a.txt"); got != want {
+			t.Errorf("%s: %q, want %q", when, got, want)
+		}
+	}
+	note := func(dir, text string) {
+		t.Helper()
+		ok(t, dir, "exec", "docker compose exec -T a sh -c 'echo "+text+" > /notes/x'")
+	}
+
+	// git deletes the folder and makes it again.
+	back := filepath.Join(repo, "e2e-back")
+	ok(t, back, "up")
+	note(back, "1")
+	sh(t, repo, "git switch -qc without && git rm -rq e2e-back && git -c user.name=t -c user.email=t@example.com commit -qm without && test ! -e e2e-back && git switch -q main")
+	ok(t, back, "exec", "docker", "compose", "ps")
+	if out := ok(t, back, "status"); !strings.Contains(out, "was replaced") {
+		t.Errorf("status of a folder that was made again:\n%s", out)
+	}
+	ok(t, back, "up")
+	notes("after a switch of branches", back, "1\nback\n")
+	if out := run(t, back, "up").err; strings.Contains(out, "restarting") {
+		t.Errorf("the den is restarted again and again:\n%s", out)
+	}
+	// While the folder is away, nobody may make it again.
+	sh(t, repo, "git switch -q without && docker restart -t 75 stackden-e2e-back")
+	time.Sleep(5 * time.Second)
+	sh(t, repo, "test ! -e e2e-back && git switch -q main")
+	ok(t, back, "up")
+	notes("after a restart without the folder", back, "1\nback\n")
+	renamed := filepath.Join(repo, "e2e-front")
+	ok(t, back, "stop")
+	sh(t, repo, "mv e2e-back e2e-front")
+	ok(t, renamed, "up")
+	notes("after a move", renamed, "1\nback\n")
+	sh(t, repo, "test ! -e e2e-back")
+
+	// A project of its own inside another one that has a den.
+	inner := filepath.Join(repo, "e2e-inner")
+	ok(t, repo, "up")
+	note(repo, "2")
+	if r := run(t, filepath.Join(inner, "src"), "up"); r.code != 0 || !strings.Contains(r.err, "den e2e-mono") || !strings.Contains(r.err, "--name") {
+		t.Errorf("up in an inner project: %+v", r)
+	}
+	ok(t, inner, "up", "--name", "e2e-inner")
+	note(inner, "3")
+	ok(t, inner, "rm")
+	ok(t, filepath.Join(inner, "src"), "up")
+	notes("an inner project after rm", inner, "3\ninner\n")
+	// The folder that only holds the compose file is no project of its own.
+	deploy := filepath.Join(repo, "deploy")
+	ok(t, deploy, "rm")
+	ok(t, deploy, "up")
+	notes("the folder of the compose file", deploy, "2\ndeploy\n")
+	if s := look(t, deploy); s.Name != "e2e-mono" {
+		t.Errorf("the folder of the compose file has the den %s", s.Name)
+	}
+}
+
 // TestPlaces moves projects while something else is or comes to their old path. Every
 // project has to keep its own database.
 func TestPlaces(t *testing.T) {
@@ -631,6 +790,11 @@ func TestInterruptedUp(t *testing.T) {
 		t.Errorf("Ctrl-C during setup: exit %d after %s\n%s", code, took, said)
 	}
 	sh(t, dir, "rm stackden.toml")
+	if exec.Command("docker", "image", "inspect", "postgres:17-alpine").Run() == nil {
+		if said, code, took := interrupt(t, dir, syscall.SIGTERM, "copying image", time.Second, "up"); code != 143 || took > 5*time.Second {
+			t.Errorf("SIGTERM while an image is copied: exit %d after %s\n%s", code, took, said)
+		}
+	}
 
 	slow := func(dir, then string) {
 		sh(t, dir, "git checkout -q web/Dockerfile; echo 'RUN sleep 12"+then+"' >> web/Dockerfile")
@@ -821,6 +985,70 @@ func TestExec(t *testing.T) {
 	ok(t, dir, "stop")
 	if r := <-waited; r.code != 125 || !strings.Contains(r.err, "was cut off") {
 		t.Errorf("a job that is cut off: %+v", r)
+	}
+}
+
+// ctrlC runs a script on a terminal, presses Ctrl-C a moment after it has printed
+// "go", and returns the rest of the output.
+func ctrlC(t *testing.T, dir, script string) string {
+	t.Helper()
+	sh(t, dir, "cat > pressed.sh <<'END'\n"+script+"\nEND")
+	cmd := exec.Command("timeout", "60", "script", "-qec", "bash pressed.sh", "/dev/null")
+	cmd.Dir = dir
+	keys, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	rest, pressed := "", false
+	for lines := bufio.NewScanner(out); lines.Scan(); {
+		if line := strings.TrimSpace(strings.ReplaceAll(lines.Text(), "^C", "")); pressed && line != "" {
+			rest += line + "\n"
+		} else if line == "go" {
+			pressed = true
+			time.Sleep(1500 * time.Millisecond)
+			_, _ = keys.Write([]byte{3})
+		}
+	}
+	if _ = cmd.Wait(); cmd.ProcessState.ExitCode() == 124 {
+		t.Errorf("%s\n does not end", script)
+	}
+	return rest
+}
+
+// TestCtrlC checks that a script on a terminal notices the end of its commands, and that
+// nothing keeps running in the den.
+func TestCtrlC(t *testing.T) {
+	dir := shop(t, "e2e-keys")
+	sh(t, dir, "rm compose.yaml")
+	ok(t, dir, "up")
+	ok(t, dir, "job", "start", "long", "sleep 4250")
+	sh(t, dir, `printf 'trap "sleep 1; echo bye; exit 3" INT\necho go\nwhile :; do sleep 0.1; done\n' > polite.sh`)
+	for script, want := range map[string]string{
+		"echo go; " + *bin + " job wait long; echo code $?":                               "code 130\n",
+		"echo go; " + *bin + " job logs -f long; echo code $?":                            "code 130\n",
+		"echo go; " + *bin + " exec sleep 4251 > out; echo code $?":                       "code 130\n",
+		"echo go; " + *bin + " exec sleep 4251 </dev/null; echo code $?":                  "code 130\n",
+		"echo go; echo x | " + *bin + " exec sleep 4251; echo code $?":                    "code 130\n",
+		"echo go; " + *bin + " exec 'trap \"exit 0\" INT; sleep 4251' >out; echo code $?": "code 130\n",
+		*bin + " exec bash polite.sh </dev/null; echo code $?":                            "bye\ncode 3\n",
+		*bin + " exec bash polite.sh | (trap '' INT; cat); echo code ${PIPESTATUS[0]}":    "bye\ncode 3\n",
+		// Shells switch off Ctrl-C for what they put into the background.
+		*bin + " exec sleep 4251 & " + *bin + " exec sleep 4251 & echo go; wait": "",
+	} {
+		if got := ctrlC(t, dir, script); got != want {
+			t.Errorf("%s\n got %q, want %q", script, got, want)
+		}
+		time.Sleep(time.Second)
+		if r := run(t, dir, "exec", "pgrep -af 'sleep 4251|polite' | grep -v pgrep"); r.out != "" {
+			t.Errorf("%s\n left in the den: %s", script, r.out)
+		}
 	}
 }
 

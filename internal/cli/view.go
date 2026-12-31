@@ -28,6 +28,7 @@ type view struct {
 	owner    string // the den that owns the original ports, if any
 	away     bool   // commands need the den's name, because the user is elsewhere
 	replaced bool   // another directory has taken the place of the den's
+	remade   bool   // git has made the directory again since the den started
 }
 
 // look collects the state of all dens, from the dashboard when it runs and from
@@ -78,7 +79,7 @@ func (a *app) view(name string) (view, error) {
 		if d.Name == name {
 			h := home(name, d.Dir)
 			d.Missing = h.Missing()
-			return view{Den: d, Active: st.Active == name, Dashboard: url, owner: st.Active, away: !a.isHere(name), replaced: h.Away()}, nil
+			return view{Den: d, Active: st.Active == name, Dashboard: url, owner: st.Active, away: !a.isHere(name), replaced: h.Away(), remade: h.Remade()}, nil
 		}
 	}
 	return view{}, fmt.Errorf("den %q disappeared", name)
@@ -239,7 +240,7 @@ func (v view) hints() []string {
 		add("The den is starting. Ask again in a few seconds.")
 		return h
 	}
-	if v.DirID != "" && !inDen() && v.DirID != api.DirID(v.Dir) {
+	if v.remade || v.DirID != "" && !inDen() && v.DirID != api.DirID(v.Dir) {
 		add("Its directory was replaced since the den started, and the den still has the old one. Fix that: %s", up)
 	}
 	running, total := v.Counts()

@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -75,13 +76,16 @@ func (a *app) up(args []string) error {
 		}
 	}
 
-	p, unlock, err := a.claim(dir)
+	o := newDen{*name, *from, *memory, *pause, *adopt, *gpu}
+	p, unlock, err := a.claim(dir, o)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	dir = p.dir
-	o := newDen{*name, *from, *memory, *pause, *adopt, *gpu}
+	if p.inner != "" {
+		note("%s is inside of %s, so this brings up the stack of den %s; for a den of its own: stackden up --name NAME", p.inner, p.dir, p.found.Name)
+	}
 	d, exists, err := a.decide(p, &o)
 	if err != nil {
 		return err
@@ -147,6 +151,7 @@ func (a *app) up(args []string) error {
 // project is a directory and the den or kept data that belongs to it.
 type project struct {
 	dir   string // where its den is or would be made for
+	inner string // a project of its own in there that the caller is in, if any
 	found den.Found
 	dens  []den.Den
 	left  []den.Leftover
@@ -160,17 +165,41 @@ func (a *app) survey(from string) (p project, err error) {
 	if p.left, err = a.leftovers(p.dens); err != nil {
 		return p, err
 	}
+	p.locate(from)
+	return p, nil
+}
+
+// locate fills in what the dens and the kept data say about a directory.
+func (p *project) locate(from string) {
 	p.dir = projectDir(from)
 	p.found = den.Locate(homes(p.dens, nil), from)
-	// Kept data of a parent directory says nothing about a project of its own.
-	if all := den.Locate(homes(p.dens, p.left), from); all.Kept &&
-		(all.At == p.found.At || p.found.Place == den.Nowhere && (all.At == p.dir || !isProject(p.dir))) {
+	// Kept data goes before the den of a directory further up, but says nothing about
+	// a project of its own further down.
+	all := den.Locate(homes(p.dens, p.left), from)
+	near := all.At == p.dir || !isProject(p.dir)
+	if all.Kept && (all.At == p.found.At || near && (p.found.Place == den.Nowhere || all.Place != den.Replaced)) {
 		p.found = all
 	}
 	if p.found.Place != den.Nowhere {
 		p.dir = p.found.At
+		for d := from; strings.HasPrefix(d, p.dir+"/"); d = filepath.Dir(d) {
+			if isProject(d) {
+				if own := projectDir(d); strings.HasPrefix(own, p.dir+"/") {
+					p.inner = own
+				}
+				break
+			}
+		}
 	}
-	return p, nil
+}
+
+// split leaves the den of the project around the inner one alone if the flags of `up`
+// ask for a new den.
+func (p project) split(o newDen) project {
+	if p.inner != "" && (o.from != "" || o.name != "" && o.name != p.found.Name) {
+		p.dir, p.inner, p.found = p.inner, "", den.Found{}
+	}
+	return p
 }
 
 // homes lists the directories that dens and kept data belong to.
@@ -180,7 +209,7 @@ func homes(dens []den.Den, left []den.Leftover) []den.Home {
 	add := func(name, dir string, kept bool) {
 		h := den.Home{Name: name, Dir: dir, Kept: kept}
 		if k := seen[name]; k.Dir == dir {
-			h.DirID, h.Used = k.DirID, k.Used
+			h.DirID, h.Tree, h.Used = k.DirID, k.Tree, k.Used
 		}
 		out = append(out, h)
 	}
@@ -201,12 +230,13 @@ func home(name, dir string) den.Home {
 // claim is survey for commands that make or change the project's den. Until unlock,
 // no other stackden process does that: several agents in one project tend to run
 // `stackden up` at the same moment.
-func (a *app) claim(from string) (p project, unlock func(), err error) {
+func (a *app) claim(from string, o newDen) (p project, unlock func(), err error) {
 	locked := ""
 	for {
 		if p, err = a.survey(from); err != nil {
 			break
 		}
+		p = p.split(o)
 		if p.dir == locked {
 			return p, unlock, nil
 		}
@@ -280,8 +310,8 @@ func (a *app) deleted(d den.Den) bool {
 // revive starts the den of a project, or lets a running one follow what has changed
 // around it.
 func (a *app) revive(d den.Den, cfg config.Config) (den.Den, error) {
-	a.remember(d.Name, d.Spec, true)
 	r, _ := gitinfo.Find(d.Spec.Dir)
+	remade := home(d.Name, d.Spec.Dir).Remade()
 	if d.BindsChanged() && !(r.Broken && d.State == "running") {
 		note("the directories that den %s needs have changed; making it again with the same data", d.Name)
 		if err := a.recreate(d, d.Spec, cfg); err != nil {
@@ -291,8 +321,9 @@ func (a *app) revive(d den.Den, cfg config.Config) (den.Den, error) {
 		if d, err = a.find(d.Name); err != nil {
 			return d, err
 		}
+		remade = false
 	}
-	if d.State == "running" && a.stale(d) {
+	if d.State == "running" && (remade || a.stale(d)) {
 		note("%s was replaced while den %s was running; restarting the den to pick up the new one", d.Spec.Dir, d.Name)
 		a.warnJobs(d)
 		if err := a.m.Stop(a.ctx, d); err != nil {
@@ -303,7 +334,16 @@ func (a *app) revive(d den.Den, cfg config.Config) (den.Den, error) {
 	if d.State != "running" {
 		note("starting den %s", d.Name)
 	}
-	return d, a.m.Start(a.ctx, d)
+	return d, a.startOwn(d)
+}
+
+// startOwn starts a den whose directory is the right one.
+func (a *app) startOwn(d den.Den) error {
+	if err := a.m.Start(a.ctx, d); err != nil {
+		return err
+	}
+	a.remember(d.Name, d.Spec, true)
+	return nil
 }
 
 // lock makes stackden processes that change the den of dir take turns.
@@ -499,7 +539,7 @@ func (a *app) create(p project, cfg config.Config, o newDen) (den.Den, error) {
 	note("creating den %s", name)
 	_, err = a.m.Create(a.ctx, name, spec, reuse)
 	if a.ctx.Err() != nil {
-		err = errors.New("interrupted")
+		err = context.Cause(a.ctx)
 	}
 	if err != nil {
 		return den.Den{}, err
@@ -511,12 +551,18 @@ func (a *app) create(p project, cfg config.Config, o newDen) (den.Den, error) {
 }
 
 // holdInterrupt makes Ctrl-C end what uses a.ctx instead of the program, so that it
-// can clean up. The function it returns goes back to normal.
+// can clean up. The function it returns goes back to normal. After a Ctrl-C there is
+// no normal: a.ctx stays as it is, and nothing new begins.
 func (a *app) holdInterrupt() (release func()) {
 	outer := a.ctx
 	ctx, stop := endOn(outer, os.Interrupt)
 	a.ctx = ctx
-	return func() { stop(); a.ctx = outer }
+	return func() {
+		stop()
+		if a.signal() == 0 {
+			a.ctx = outer
+		}
+	}
 }
 
 // inheritName returns the Compose project name with which the stack in dir finds the
@@ -539,7 +585,7 @@ func inheritName(dir string, was den.Home, set string) string {
 func (a *app) remember(name string, s den.Spec, checked bool) {
 	a.keep(name, func(k *config.Kept) {
 		if checked || k.Dir != s.Dir || k.DirID == "" {
-			k.DirID = api.LastingID(s.Dir)
+			k.DirID, k.Tree = api.LastingID(s.Dir), den.TreeID(s.Dir)
 		}
 		k.Dir, k.Project, k.Memory, k.GPU, k.Used = s.Dir, s.Project, s.Memory, s.GPU, time.Now()
 	})
@@ -696,8 +742,8 @@ func (a *app) copyFrom(src den.Den, name string, spec den.Spec, pause bool) (err
 	defer a.holdInterrupt()()
 	ctx, copied := a.ctx, false
 	defer func() {
-		if err == nil && ctx.Err() != nil {
-			err = errors.New("interrupted")
+		if err == nil {
+			err = context.Cause(ctx)
 		}
 		if err != nil && copied { // or the next attempt would find data and refuse
 			err = errors.Join(err, a.m.Purge(context.WithoutCancel(ctx), name))
@@ -717,10 +763,7 @@ func (a *app) copyFrom(src den.Den, name string, spec den.Spec, pause bool) (err
 		}()
 		note("stopping den %s for the copy", src.Name)
 		if err := a.m.Stop(ctx, src); err != nil {
-			if ctx.Err() != nil {
-				err = errors.New("interrupted")
-			}
-			return err
+			return cmp.Or(context.Cause(ctx), err)
 		}
 	}
 	err = a.m.CopyData(ctx, src, name, spec)
@@ -903,6 +946,9 @@ func (a *app) stack(d den.Den, cfg config.Config) error {
 	if config.ComposeFile(d.Spec.Dir) != "" {
 		a.seed(d)
 	}
+	if err := context.Cause(a.ctx); err != nil {
+		return err
+	}
 	note("running: %s", cmd)
 	id := runID()
 	if err := a.quietly("`"+cmd+"`", d, id, a.docker(execArgs(d, d.Spec.Dir, nil, nil, []string{"stackden", "_run", id, "bash", "-c", cmd})...)); err != nil {
@@ -921,12 +967,13 @@ func (a *app) stack(d den.Den, cfg config.Config) error {
 // Agents and scripts pay for every line, so they only get the end of it, and only
 // when the command fails.
 func (a *app) quietly(what string, d den.Den, id string, cmd *exec.Cmd) error {
-	if a.ctx.Err() != nil {
-		return errors.New("interrupted")
+	if err := context.Cause(a.ctx); err != nil {
+		return err
 	}
 	var tail bytes.Buffer
 	if isTerminal(os.Stderr) {
-		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		_, w := outputs()
+		cmd.Stdout, cmd.Stderr = w, w
 	} else {
 		cmd.Stdout, cmd.Stderr = &tail, &tail
 	}
@@ -1000,9 +1047,16 @@ func interactive() bool {
 	return isTerminal(os.Stdin) && isTerminal(os.Stderr) && foreground(os.Stdin)
 }
 
+// inScriptBackground says that a script has started stackden with &. It looks like any
+// other command on the terminal then, except that shells switch off Ctrl-C for it.
+var inScriptBackground = signal.Ignored(syscall.SIGINT)
+
 // foreground reports whether this process may read from a terminal. The kernel stops
 // background processes that try, such as those started with & or by timeout.
 func foreground(terminal *os.File) bool {
+	if inScriptBackground {
+		return false
+	}
 	owner, err := unix.IoctlGetInt(int(terminal.Fd()), unix.TIOCGPGRP)
 	return err != nil || owner == unix.Getpgrp()
 }

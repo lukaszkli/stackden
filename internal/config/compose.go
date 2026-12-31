@@ -8,34 +8,146 @@ import (
 	"strings"
 )
 
-// ComposeValueFlags are the flags of `docker compose` before the subcommand that
-// take a value.
-var ComposeValueFlags = map[string]bool{
+// valueFlags are the flags of `docker compose` before the subcommand that take a value.
+var valueFlags = map[string]bool{
 	"-f": true, "--file": true, "-p": true, "--project-name": true, "--profile": true, "--env-file": true,
 	"--project-directory": true, "--workdir": true, "--progress": true, "--ansi": true, "--parallel": true,
 }
 
-var topLevelName = regexp.MustCompile(`(?m)^name:[ \t]*["']?([^"'#\s]+)`)
+// ComposeFlag takes the first flag from the words after `docker compose`. flag is
+// empty when the subcommand comes next. It is not ok if the value of the flag is missing.
+func ComposeFlag(args []string) (flag, value string, rest []string, ok bool) {
+	if len(args) == 0 || !strings.HasPrefix(args[0], "-") {
+		return "", "", args, true
+	}
+	word, rest := args[0], args[1:]
+	if len(word) > 2 && word[1] != '-' && valueFlags[word[:2]] { // -fFILE
+		return word[:2], strings.TrimPrefix(word[2:], "="), rest, true
+	}
+	flag, value, inline := strings.Cut(word, "=")
+	if valueFlags[flag] && !inline {
+		if len(rest) == 0 {
+			return flag, "", nil, false
+		}
+		value, rest = rest[0], rest[1:]
+	}
+	return flag, value, rest, true
+}
 
-// StackName is the project name Compose gives the stack in dir when nothing on the
-// command line says otherwise. Often that is the name of a directory. as takes the
-// place of dir there: the path the project had earlier.
+// Source says where the name of a stack comes from.
+type Source int
+
+const (
+	FromDirectory Source = iota // nobody chose one
+	FromFile                    // `name:` in a compose file
+	FromEnvFile                 // COMPOSE_PROJECT_NAME in .env, or in a file given with --env-file
+	FromCaller                  // -p, or a variable of the command's environment
+)
+
+// Stack is what a Compose command is about.
+type Stack struct {
+	Name     string // the project name, which is part of the names of its volumes
+	From     Source
+	Dir      string   // the project directory
+	Files    []string // the compose files
+	EnvFiles []string // the files given with --env-file
+}
+
+// FindStack works out which stack Compose would work on. args are the words after
+// `docker compose`, cwd is where they are run, and env looks up a variable there. It
+// is not ok if there is no compose file.
+func FindStack(args []string, cwd string, env func(string) string) (s Stack, ok bool) {
+	base, name := "", env("COMPOSE_PROJECT_NAME")
+	for {
+		flag, value, rest, ok := ComposeFlag(args)
+		if !ok {
+			return s, false
+		}
+		if flag == "" {
+			break
+		}
+		args = rest
+		switch flag {
+		case "-p", "--project-name":
+			name = value
+		case "-f", "--file":
+			s.Files = append(s.Files, under(cwd, value))
+		case "--env-file":
+			s.EnvFiles = append(s.EnvFiles, under(cwd, value))
+		case "--project-directory", "--workdir":
+			base = under(cwd, value)
+		}
+	}
+	if v := env("COMPOSE_ENV_FILES"); v != "" && len(s.EnvFiles) == 0 {
+		for _, f := range strings.Split(v, ",") {
+			s.EnvFiles = append(s.EnvFiles, under(cwd, f))
+		}
+	}
+	projectDir := func() string {
+		if base == "" && len(s.Files) > 0 {
+			return filepath.Dir(s.Files[0])
+		}
+		return cmp.Or(base, cwd)
+	}
+	// Compose reads .env before and after it looks for the compose file. The first
+	// place wins.
+	envFiles := s.EnvFiles
+	if len(envFiles) == 0 {
+		envFiles = []string{filepath.Join(projectDir(), ".env")}
+	}
+	if v := cmp.Or(env("COMPOSE_FILE"), dotenv("COMPOSE_FILE", envFiles...)); v != "" && len(s.Files) == 0 {
+		for _, f := range strings.Split(v, cmp.Or(env("COMPOSE_PATH_SEPARATOR"), dotenv("COMPOSE_PATH_SEPARATOR", envFiles...), ":")) {
+			s.Files = append(s.Files, under(cwd, f))
+		}
+	}
+	for dir := projectDir(); len(s.Files) == 0; dir = filepath.Dir(dir) {
+		if s.Files = usualFiles(dir); len(s.Files) == 0 && dir == filepath.Dir(dir) {
+			return s, false
+		}
+	}
+	s.Dir = projectDir()
+
+	if name != "" {
+		s.Name, s.From = name, FromCaller
+		return s, true
+	}
+	name = dotenv("COMPOSE_PROJECT_NAME", envFiles...)
+	if name == "" && len(s.EnvFiles) == 0 {
+		name = dotenv("COMPOSE_PROJECT_NAME", filepath.Join(s.Dir, ".env"))
+	}
+	if name != "" {
+		s.Name, s.From = name, FromEnvFile
+		return s, true
+	}
+	s.Name, s.From = ProjectName(s.Dir), FromDirectory
+	for _, f := range s.Files { // the last one that has a name wins
+		if name := nameIn(f); name != "" {
+			s.Name, s.From = name, FromFile
+		}
+	}
+	return s, true
+}
+
+// OwnStack is the stack that `docker compose` typed in dir works on. It is in a
+// folder of dir if .env says so.
+func OwnStack(dir string) Stack {
+	if ComposeFile(dir) != "" {
+		if s, ok := FindStack(nil, dir, func(string) string { return "" }); ok {
+			return s
+		}
+	}
+	return Stack{Dir: dir, Name: ProjectName(dir)}
+}
+
+// StackName is the name of the stack in dir if dir had the path as.
 func StackName(dir, as string) string {
-	if name := EnvProject(dir); name != "" {
-		return name
-	}
-	file := ComposeFile(dir)
-	if file == "" {
-		return ProjectName(as)
-	}
-	if name := nameIn(file); name != "" {
-		return name
-	}
-	if base := filepath.Dir(file); base != dir {
-		return ProjectName(base)
+	if s := OwnStack(dir); s.From != FromDirectory || s.Dir != dir {
+		return s.Name
 	}
 	return ProjectName(as)
 }
+
+var topLevelName = regexp.MustCompile(`(?m)^name:[ \t]*["']?([^"'#\s]+)`)
 
 func nameIn(file string) string {
 	raw, err := os.ReadFile(file)
@@ -48,77 +160,6 @@ func nameIn(file string) string {
 	return ""
 }
 
-// IsStackOf reports whether a Compose command is about the stack in dir and leaves
-// the project name to Compose. args are the words after `docker compose`, cwd is
-// where they are run.
-func IsStackOf(dir string, args []string, cwd string) bool {
-	var files []string
-	base := ""
-	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		flag, value, inline := strings.Cut(args[0], "=")
-		args = args[1:]
-		if ComposeValueFlags[flag] && !inline {
-			if len(args) == 0 {
-				return false
-			}
-			value, args = args[0], args[1:]
-		}
-		switch flag {
-		case "-p", "--project-name":
-			return false
-		case "-f", "--file":
-			files = append(files, under(cwd, value))
-		case "--project-directory", "--workdir":
-			base = under(cwd, value)
-		}
-	}
-	if len(files) == 0 {
-		if v := os.Getenv("COMPOSE_FILE"); v != "" {
-			for _, f := range strings.Split(v, separator(os.Getenv("COMPOSE_PATH_SEPARATOR"))) {
-				files = append(files, under(cwd, f))
-			}
-		}
-	}
-	if len(files) == 0 {
-		// Compose looks for a file in this directory and then in its parents.
-		for d := cmp.Or(base, cwd); ; d = filepath.Dir(d) {
-			if f := ComposeFile(d); f != "" {
-				files = append(files, f)
-				break
-			}
-			if d == filepath.Dir(d) {
-				return false
-			}
-		}
-	}
-	if base == "" {
-		base = filepath.Dir(files[0])
-	}
-	own := dir
-	if f := ComposeFile(dir); f != "" {
-		own = filepath.Dir(f)
-	}
-	if resolved(base) != resolved(own) {
-		return false
-	}
-	if EnvProject(dir) != "" {
-		return true // Compose takes this name before the one in a file
-	}
-	for _, f := range files {
-		if nameIn(f) != "" {
-			return false
-		}
-	}
-	return true
-}
-
-func resolved(p string) string {
-	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
-	}
-	return p
-}
-
 func under(cwd, p string) string {
 	if filepath.IsAbs(p) {
 		return filepath.Clean(p)
@@ -126,17 +167,24 @@ func under(cwd, p string) string {
 	return filepath.Join(cwd, p)
 }
 
-func separator(v string) string { return cmp.Or(v, ":") }
+var (
+	composeFiles  = []string{"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}
+	overrideFiles = []string{"compose.override.yml", "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml"}
+)
 
-var composeFiles = []string{"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
-
-// ComposeFile returns the compose file Docker would pick in dir, or "". When .env
-// lists files in COMPOSE_FILE, it is the first of them.
-func ComposeFile(dir string) string {
-	names := composeFiles
-	if v := dotenv(dir, "COMPOSE_FILE"); v != "" {
-		names = append(strings.Split(v, separator(dotenv(dir, "COMPOSE_PATH_SEPARATOR")))[:1], composeFiles...)
+// usualFiles returns the files Compose picks in dir by itself.
+func usualFiles(dir string) []string {
+	main := firstFile(dir, composeFiles)
+	if main == "" {
+		return nil
 	}
+	if more := firstFile(dir, overrideFiles); more != "" {
+		return []string{main, more}
+	}
+	return []string{main}
+}
+
+func firstFile(dir string, names []string) string {
 	for _, f := range names {
 		f = under(dir, f)
 		if st, err := os.Stat(f); err == nil && !st.IsDir() {
@@ -146,29 +194,37 @@ func ComposeFile(dir string) string {
 	return ""
 }
 
-// EnvProject is the project name the .env file in dir gives, if any.
-func EnvProject(dir string) string { return dotenv(dir, "COMPOSE_PROJECT_NAME") }
-
-// dotenv reads one variable from the .env file in dir.
-func dotenv(dir, name string) string {
-	raw, err := os.ReadFile(filepath.Join(dir, ".env"))
-	if err != nil {
-		return ""
+// ComposeFile returns the compose file Docker would pick in dir, or "". When .env
+// lists files in COMPOSE_FILE, it is the first of them.
+func ComposeFile(dir string) string {
+	names, env := composeFiles, filepath.Join(dir, ".env")
+	if v := dotenv("COMPOSE_FILE", env); v != "" {
+		names = append(strings.Split(v, cmp.Or(dotenv("COMPOSE_PATH_SEPARATOR", env), ":"))[:1], composeFiles...)
 	}
-	value := ""
-	for line := range strings.Lines(string(raw)) {
-		line = strings.TrimPrefix(strings.TrimSpace(line), "export ")
-		k, v, ok := strings.Cut(line, "=")
-		if !ok || strings.TrimSpace(k) != name {
+	return firstFile(dir, names)
+}
+
+// dotenv reads one variable from env files. The last file that has it wins.
+func dotenv(name string, files ...string) (value string) {
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
 			continue
 		}
-		v = strings.TrimSpace(v)
-		if len(v) > 1 && (v[0] == '"' || v[0] == '\'') && strings.IndexByte(v[1:], v[0]) >= 0 {
-			value = v[1 : 1+strings.IndexByte(v[1:], v[0])]
-			continue
+		for line := range strings.Lines(string(raw)) {
+			line = strings.TrimPrefix(strings.TrimSpace(line), "export ")
+			k, v, ok := strings.Cut(line, "=")
+			if !ok || strings.TrimSpace(k) != name {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			if len(v) > 1 && (v[0] == '"' || v[0] == '\'') && strings.IndexByte(v[1:], v[0]) >= 0 {
+				value = v[1 : 1+strings.IndexByte(v[1:], v[0])]
+				continue
+			}
+			v, _, _ = strings.Cut(v, " #")
+			value = strings.TrimSpace(v)
 		}
-		v, _, _ = strings.Cut(v, " #")
-		value = strings.TrimSpace(v)
 	}
 	return value
 }

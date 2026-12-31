@@ -13,11 +13,11 @@ import (
 // den is not logged in to. It is only a shortcut: `up` pulls what is missing and
 // reports what is wrong with the compose file.
 func (a *app) seed(d den.Den) {
-	raw, err := a.docker(execArgs(d, d.Spec.Dir, nil, nil, []string{"docker", "compose", "config", "--format", "json"})...).Output()
+	raw, err := a.dockerFor(a.ctx, execArgs(d, d.Spec.Dir, nil, nil, []string{"docker", "compose", "config", "--format", "json"})...).Output()
 	if err != nil {
 		return
 	}
-	have, err := a.docker("exec", d.ID, "docker", "images", "--format", "{{.Repository}}:{{.Tag}}").Output()
+	have, err := a.dockerFor(a.ctx, "exec", d.ID, "docker", "images", "--format", "{{.Repository}}:{{.Tag}}").Output()
 	if err != nil {
 		return
 	}
@@ -26,7 +26,9 @@ func (a *app) seed(d den.Den) {
 			continue
 		}
 		note("copying image %s from this machine's Docker", ref)
-		if err := a.copyImage(ref, d); err != nil {
+		if err := a.copyImage(ref, d); a.ctx.Err() != nil {
+			return
+		} else if err != nil {
 			note("warning: that did not work (%v); it will be downloaded", err)
 		}
 	}
@@ -71,7 +73,7 @@ func shortRef(ref string) string {
 }
 
 func (a *app) copyImage(ref string, d den.Den) error {
-	save, load := a.docker("save", ref), a.docker("exec", "--interactive", d.ID, "docker", "load", "--quiet")
+	save, load := a.dockerFor(a.ctx, "save", ref), a.dockerFor(a.ctx, "exec", "--interactive", d.ID, "docker", "load", "--quiet")
 	pipe, err := save.StdoutPipe()
 	if err != nil {
 		return err

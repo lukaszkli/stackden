@@ -4,6 +4,7 @@ package inside
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -50,6 +51,15 @@ func Init() int {
 		defer dns()
 	}
 
+	list, err := openStacks(dataRoot, os.Getenv(api.EnvDir))
+	if err != nil {
+		logf("cannot prepare the data for %s: %v", os.Getenv(api.EnvDir), err)
+		return 1
+	}
+	if raw, err := json.Marshal(list.Earlier); err == nil {
+		_ = os.WriteFile(earlierFile, raw, 0o644)
+	}
+
 	dockerd, err := startDockerd()
 	if err != nil {
 		logf("cannot start dockerd: %v", err)
@@ -83,7 +93,9 @@ func Init() int {
 				<-exited
 				return 1
 			}
-			if err := serveAPI(engine.New("/var/run/docker.sock")); err != nil {
+			e := engine.New("/var/run/docker.sock")
+			go list.watch(ctx, e, dataRoot)
+			if err := serveAPI(e); err != nil {
 				logf("cannot serve the den API: %v", err)
 				return 1
 			}

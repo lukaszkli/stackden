@@ -158,6 +158,7 @@ func TestStackName(t *testing.T) {
 		{map[string]string{"compose.yaml": "name: \"fixed\" # for all\nservices: {}\n"}, "fixed", "fixed"},
 		{map[string]string{"compose.yaml": "name: fixed\n", ".env": "A=1\nCOMPOSE_PROJECT_NAME=env\n"}, "env", "env"},
 		{map[string]string{"docker/compose.yaml": "services: {}\n", ".env": "COMPOSE_FILE=docker/compose.yaml\n"}, "docker", "docker"},
+		{map[string]string{"compose.yaml": "services: {}\n", "dev.yaml": "name: fixed\n", ".env": "COMPOSE_FILE=compose.yaml:dev.yaml\n"}, "fixed", "fixed"},
 	} {
 		dir := filepath.Join(t.TempDir(), "Shop")
 		for name, text := range c.files {
@@ -173,44 +174,67 @@ func TestStackName(t *testing.T) {
 	}
 }
 
-func TestIsStackOf(t *testing.T) {
-	t.Setenv("COMPOSE_FILE", "")
-	dir := t.TempDir()
-	for _, d := range []string{"src", "tools", "named", "folder/docker"} {
-		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+func TestFindStack(t *testing.T) {
+	root := t.TempDir()
+	for name, text := range map[string]string{
+		"shop/compose.yaml": "services: {}", "shop/dev.yaml": "name: dev", "shop/.env.dev": "COMPOSE_PROJECT_NAME=eshop",
+		"shop/tools/compose.yaml": "services: {}", "shop/src/a.txt": "",
+		"named/compose.yaml": "name: fixed", "named/compose.override.yaml": "name: over",
+		"env/compose.yaml": "name: fixed", "env/.env": "COMPOSE_PROJECT_NAME=mine",
+		"folder/deploy/compose.yaml": "services: {}", "folder/deploy/more.yaml": "name: more",
+		"folder/.env":        "COMPOSE_FILE=deploy/compose.yaml",
+		"list/compose.yaml":  "name: first",
+		"list/more.yaml":     "name: second",
+		"list/last.yaml":     "services: {}",
+		"list/.env":          "COMPOSE_FILE=compose.yaml:more.yaml:last.yaml",
+		"late/deploy/c.yaml": "services: {}",
+		"late/deploy/.env":   "COMPOSE_PROJECT_NAME=late",
+		"late/.env":          "COMPOSE_FILE=deploy/c.yaml",
+		"nothing/a.txt":      "",
+	} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		write(t, root, name, text+"\n")
 	}
-	write(t, dir, "compose.yaml", "services: {}\n")
-	write(t, dir, "tools/compose.yaml", "services: {}\n")
-	write(t, dir, "named/compose.yaml", "name: fixed\n")
-	write(t, dir, "folder/docker/compose.yaml", "services: {}\n")
-	write(t, dir, "folder/.env", "COMPOSE_FILE=docker/compose.yaml\n")
 	for _, c := range []struct {
-		project, cwd, args string
-		want               bool
+		cwd, args, env string
+		name, dir      string
+		from           Source
 	}{
-		{"", "", "up -d", true},
-		{"", "src", "--profile dev up", true},
-		{"", "", "-f compose.yaml -f tools/compose.yaml up", true},
-		{"", "tools", "-f ../compose.yaml up", true},
-		{"", "", "-p other up", false},
-		{"", "", "--project-name=other up", false},
-		{"", "tools", "up", false},
-		{"", "", "-f tools/compose.yaml up", false},
-		{"", "", "-f tools/compose.yaml --project-directory . up", true},
-		{"", "", "--project-directory tools up", false},
-		{"named", "named", "up", false},
-		{"folder", "folder", "up", true},
-		{"folder", "", "up", false},
+		{"shop", "up -d", "", "shop", "shop", FromDirectory},
+		{"shop/src", "--profile dev up", "", "shop", "shop", FromDirectory},
+		{"shop/tools", "up", "", "tools", "shop/tools", FromDirectory},
+		{"shop", "-f tools/compose.yaml up", "", "tools", "shop/tools", FromDirectory},
+		{"shop", "-f tools/compose.yaml --project-directory . up", "", "shop", "shop", FromDirectory},
+		{"shop", "-f compose.yaml -f tools/compose.yaml up", "", "shop", "shop", FromDirectory},
+		{"shop", "-fcompose.yaml -f dev.yaml up", "", "dev", "shop", FromFile},
+		{"shop", "-p other up", "", "other", "shop", FromCaller},
+		{"shop", "-pother up", "", "other", "shop", FromCaller},
+		{"shop", "--project-name=other up", "", "other", "shop", FromCaller},
+		{"shop", "up", "COMPOSE_PROJECT_NAME=other", "other", "shop", FromCaller},
+		{"shop", "--env-file .env.dev up", "", "eshop", "shop", FromEnvFile},
+		{"shop", "up", "COMPOSE_ENV_FILES=.env.dev", "eshop", "shop", FromEnvFile},
+		{"shop", "up", "COMPOSE_FILE=dev.yaml", "dev", "shop", FromFile},
+		{"named", "up", "", "over", "named", FromFile},
+		{"env", "up", "", "mine", "env", FromEnvFile},
+		{"folder", "up", "", "deploy", "folder/deploy", FromDirectory},
+		{"folder", "-f deploy/compose.yaml -f deploy/more.yaml up", "", "more", "folder/deploy", FromFile},
+		{"list", "up", "", "second", "list", FromFile},
+		{"late", "up", "", "late", "late/deploy", FromEnvFile},
+		{"nothing", "up", "", "", "", 0},
+		{"shop", "-f", "", "", "", 0},
 	} {
-		if got := IsStackOf(filepath.Join(dir, c.project), strings.Fields(c.args), filepath.Join(dir, c.cwd)); got != c.want {
-			t.Errorf("project %q, in %q: docker compose %s: %v", c.project, c.cwd, c.args, got)
+		env := func(name string) string {
+			if k, v, _ := strings.Cut(c.env, "="); k == name {
+				return v
+			}
+			return ""
 		}
-	}
-	// A name in .env goes before the one in the file, and a copy can need another.
-	write(t, dir, "named/.env", "COMPOSE_PROJECT_NAME=mine\n")
-	if !IsStackOf(filepath.Join(dir, "named"), []string{"up"}, filepath.Join(dir, "named")) {
-		t.Error("a name from .env was taken for one from the compose file")
+		s, ok := FindStack(strings.Fields(c.args), filepath.Join(root, c.cwd), env)
+		if ok != (c.name != "") || ok && (s.Name != c.name || s.From != c.from || s.Dir != filepath.Join(root, c.dir)) {
+			t.Errorf("in %s: %s docker compose %s: %+v, %v", c.cwd, c.env, c.args, s, ok)
+		}
 	}
 }

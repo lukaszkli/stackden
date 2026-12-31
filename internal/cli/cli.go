@@ -22,6 +22,7 @@ import (
 	"github.com/lukaszkli/stackden/internal/den"
 	"github.com/lukaszkli/stackden/internal/engine"
 	"github.com/lukaszkli/stackden/internal/gitinfo"
+	"github.com/lukaszkli/stackden/internal/guard"
 	"github.com/lukaszkli/stackden/internal/inside"
 )
 
@@ -155,38 +156,61 @@ func Main(version string, plugin fs.FS, args []string) int {
 		return report(problem{msg: fmt.Sprintf("`stackden %s` works on the host only, and this is the inside of den %q", name, os.Getenv(api.EnvName)),
 			try: "stackden status"})
 	}
-	ctx, cancel := endOn(context.Background(), syscall.SIGTERM, syscall.SIGHUP)
+	signals := []os.Signal{syscall.SIGTERM, syscall.SIGHUP}
+	if inScriptBackground {
+		signals = append(signals, syscall.SIGINT) // it does not end the program by itself then
+	}
+	ctx, cancel := endOn(context.Background(), signals...)
 	defer cancel()
 	a := &app{version: version, plugin: plugin, ctx: ctx}
-	if err := a.connect(); err != nil && !cmd.noDocker {
-		return report(err)
+	err := a.connect()
+	if err == nil || cmd.noDocker {
+		err = cmd.run(a, rest)
 	}
-	return report(cmd.run(a, rest))
+	code := report(err)
+	var own exitStatus
+	if s := a.signal(); s != 0 && !errors.As(err, &own) {
+		return 128 + int(s) // whatever came of it, a script must not go on as if nothing had happened
+	}
+	return code
 }
 
-// heed is signal.Notify, except for signals that whoever started stackden has
-// switched off, as nohup does.
+// heed is signal.Notify, except for SIGHUP if whoever started stackden has switched
+// it off, as nohup does. Shells switch off SIGINT for what a script puts into the
+// background, but Ctrl-C is meant for that as well. Node and Compose also listen again.
 func heed(c chan<- os.Signal, signals ...os.Signal) {
 	for _, s := range signals {
-		if !signal.Ignored(s) {
+		if s != syscall.SIGHUP || !signal.Ignored(s) {
 			signal.Notify(c, s)
 		}
 	}
 }
 
+// interrupted is why a context has ended: because of a signal.
+type interrupted syscall.Signal
+
+func (i interrupted) Error() string { return "interrupted" }
+
 // endOn returns a context that ends with one of the signals.
 func endOn(ctx context.Context, signals ...os.Signal) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	c := make(chan os.Signal, 1)
 	heed(c, signals...)
 	go func() {
 		select {
-		case <-c:
-			cancel()
+		case s := <-c:
+			cancel(interrupted(s.(syscall.Signal)))
 		case <-ctx.Done():
 		}
 	}()
-	return ctx, func() { signal.Stop(c); cancel() }
+	return ctx, func() { signal.Stop(c); cancel(nil) }
+}
+
+// signal returns the signal that ended a.ctx, or 0.
+func (a *app) signal() syscall.Signal {
+	var i interrupted
+	errors.As(context.Cause(a.ctx), &i)
+	return syscall.Signal(i)
 }
 
 // internal runs the parts of stackden that live in containers.
@@ -443,7 +467,8 @@ func quote(s string) string {
 }
 
 // projectDir picks the directory a new den is for: the closest one, up to the
-// root of the checkout, that has a compose file or a stackden.toml.
+// root of the checkout, that has a compose file or a stackden.toml. A folder that
+// only holds the compose file of a project belongs to that.
 func projectDir(dir string) string {
 	root := ""
 	if r, ok := gitinfo.Find(dir); ok && !den.ExposesHome(r.Dir) {
@@ -451,7 +476,7 @@ func projectDir(dir string) string {
 	}
 	for d := dir; ; d = filepath.Dir(d) {
 		if hasProjectFile(d) {
-			return d
+			return stackOwner(d)
 		}
 		if d == root || root == "" || d == filepath.Dir(d) {
 			break
@@ -459,6 +484,26 @@ func projectDir(dir string) string {
 	}
 	if root != "" {
 		return root
+	}
+	return dir
+}
+
+// stackOwner returns the directory further up whose stack has its compose file in dir,
+// as COMPOSE_FILE in .env or the `up` command there say. If there is none, it is dir.
+func stackOwner(dir string) string {
+	if !missing(filepath.Join(dir, config.FileName)) {
+		return dir
+	}
+	for d := filepath.Dir(dir); d != filepath.Dir(d) && !den.ExposesHome(d); d = filepath.Dir(d) {
+		if f := config.ComposeFile(d); f != "" && filepath.Dir(f) == dir {
+			return d
+		}
+		cfg, _ := config.Load(d)
+		for _, h := range guard.Find(cfg.Up, d) {
+			if h.Dir == dir {
+				return d
+			}
+		}
 	}
 	return dir
 }

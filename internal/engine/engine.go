@@ -207,6 +207,26 @@ func (c *Client) Containers(ctx context.Context, labels ...string) ([]Container,
 	return out, err
 }
 
+// Created calls f with the labels of every container that is made from now on and
+// carries the given one. It returns when the connection ends.
+func (c *Client) Created(ctx context.Context, label string, f func(labels map[string]string)) error {
+	filters, _ := json.Marshal(map[string][]string{"type": {"container"}, "event": {"create"}, "label": {label}})
+	res, err := c.raw(ctx, "GET", "/events", url.Values{"filters": {string(filters)}}, nil)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	for events := json.NewDecoder(res.Body); ; {
+		var e struct {
+			Actor struct{ Attributes map[string]string }
+		}
+		if err := events.Decode(&e); err != nil {
+			return err
+		}
+		f(e.Actor.Attributes)
+	}
+}
+
 // Volume is a named volume.
 type Volume struct {
 	Name   string

@@ -22,6 +22,7 @@ type Hit struct {
 	Name string   // its part that names Compose, for example /usr/bin/docker compose
 	Env  bool     // gets variables from the command line, as in FOO=1 docker compose up
 	Sudo bool     // runs through sudo
+	Link string   // Dir as it was given, if that path leads through a symbolic link
 }
 
 // harmless compose subcommands never reach a daemon or only print information
@@ -206,25 +207,33 @@ func (w *walker) chdir(args []string, known int) {
 
 // compose handles a Compose command. Its name takes up the first words of full.
 func (w *walker) compose(full []string, name, known int) {
-	dir, rest := w.dir, full[name:known]
-	for len(rest) > 0 && strings.HasPrefix(rest[0], "-") {
-		flag, value, inline := strings.Cut(rest[0], "=")
-		skip := 1
-		if config.ComposeValueFlags[flag] && !inline {
-			if len(rest) < 2 {
-				return
-			}
-			value, skip = rest[1], 2
+	file, base, rest := "", "", full[name:known]
+	for {
+		flag, value, after, ok := config.ComposeFlag(rest)
+		if !ok {
+			return
 		}
+		if flag == "" {
+			break
+		}
+		rest = after
 		switch flag {
 		case "-h", "--help", "-v", "--version", "--dry-run":
 			return
 		case "-f", "--file":
-			dir = resolve(w.dir, filepath.Dir(value))
-		case "--project-directory":
-			dir = resolve(w.dir, value)
+			if file == "" {
+				file = value
+			}
+		case "--project-directory", "--workdir":
+			base = value
 		}
-		rest = rest[skip:]
+	}
+	// Compose goes by the first file, unless it is told the directory.
+	dir := w.dir
+	if base != "" {
+		dir = resolve(w.dir, base)
+	} else if file != "" {
+		dir = resolve(w.dir, filepath.Dir(file))
 	}
 	if len(rest) == 0 || harmless[rest[0]] || dir == "" {
 		return

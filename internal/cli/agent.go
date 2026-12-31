@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -231,7 +232,11 @@ func (a *app) hook(args []string) error {
 			return nil
 		}
 		for _, h := range hits {
+			given := h.Dir
 			h.Dir, h.Cwd = realPath(h.Dir), realPath(h.Cwd)
+			if given != h.Dir && slices.ContainsFunc(h.Args, func(a string) bool { return strings.Contains(a, given) }) {
+				h.Link = given
+			}
 			if msg := objection(dens, h); msg != "" {
 				fmt.Fprintln(os.Stderr, msg)
 				return exitStatus(2) // tells the agent's harness to block the command
@@ -277,6 +282,9 @@ func objection(dens []den.Den, h guard.Hit) string {
 	how, rest := "", "Leave the rest as it is."
 	if h.Sudo {
 		how = "without sudo and "
+	}
+	if h.Link != "" {
+		rest += fmt.Sprintf("\nThe den does not have the symbolic link in that path. Write %s in place of %s.", quote(h.Dir), quote(h.Link))
 	}
 	if h.Env {
 		rest += "\nVariables that the command line sets or loads do not reach the den. Pass them like this: stackden exec -e NAME=VALUE docker compose"

@@ -122,7 +122,7 @@ func TestDisableAutostart(t *testing.T) {
 		t.Errorf("%s", host)
 	}
 	cfg, _ := os.ReadFile(filepath.Join(dir, "config.v2.json"))
-	if !strings.Contains(string(cfg), `"com.docker.compose.config-hash":"copied"`) || !strings.Contains(string(cfg), `"com.docker.compose.service":"db"`) || !strings.Contains(string(cfg), `"ID":"abc"`) {
+	if !strings.Contains(string(cfg), `"com.docker.compose.config-hash":"moved"`) || !strings.Contains(string(cfg), `"com.docker.compose.service":"db"`) || !strings.Contains(string(cfg), `"ID":"abc"`) {
 		t.Errorf("%s", cfg)
 	}
 }

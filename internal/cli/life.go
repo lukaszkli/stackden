@@ -44,7 +44,7 @@ func (a *app) each(dens []den.Den, change func(den.Den) error) error {
 		}
 		errs = append(errs, change(d))
 	}
-	return errors.Join(append(errs, a.ctx.Err())...)
+	return errors.Join(append(errs, context.Cause(a.ctx))...)
 }
 
 // locked runs a change of one den while no other stackden command works on it, and
@@ -100,7 +100,10 @@ func (a *app) startOnly(d den.Den) error {
 	if msg != "" {
 		return problem{msg: msg, try: "stackden up " + quote(d.Spec.Dir)}
 	}
-	return a.m.Start(a.ctx, d)
+	if d.State == "running" {
+		return a.m.Start(a.ctx, d) // it may not be ready yet
+	}
+	return a.startOwn(d)
 }
 
 func (a *app) stop(args []string) error {
@@ -324,7 +327,7 @@ func (a *app) recreate(d den.Den, spec den.Spec, cfg config.Config) error {
 		}
 		return err
 	}
-	a.remember(d.Name, spec, false)
+	a.remember(d.Name, spec, true)
 	fresh, err := a.find(d.Name)
 	if err != nil {
 		return err

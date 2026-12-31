@@ -110,6 +110,65 @@ func TestDecide(t *testing.T) {
 	}
 }
 
+// TestInnerProject has a project with everything it needs inside another one that has
+// a den. Its folder deploy only holds the compose file.
+func TestInnerProject(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	outer, inner := filepath.Join(root, "outer"), filepath.Join(root, "outer", "inner")
+	put(t, filepath.Join(outer, ".env"), "COMPOSE_FILE=deploy/compose.yaml")
+	put(t, filepath.Join(outer, "deploy", "compose.yaml"), "services: {}")
+	put(t, filepath.Join(outer, "src", "a.txt"), "")
+	put(t, filepath.Join(inner, "compose.yaml"), "services: {}")
+	put(t, filepath.Join(inner, "src", "a.txt"), "")
+	den1 := []den.Den{{Name: "outer", Spec: den.Spec{Dir: outer}}}
+	left1, left2 := []den.Leftover{{Name: "outer", Dir: outer}}, []den.Leftover{{Name: "inner", Dir: inner}}
+	for _, c := range []struct {
+		name, from string
+		dens       []den.Den
+		left       []den.Leftover
+		o          newDen
+		dir, found string
+		inner      bool
+	}{
+		{"nothing yet", inner, nil, nil, newDen{}, inner, "", false},
+		{"the den around it", filepath.Join(inner, "src"), den1, nil, newDen{}, outer, "outer", true},
+		{"a den of its own is wanted", filepath.Join(inner, "src"), den1, nil, newDen{name: "x"}, inner, "", false},
+		{"a copy is wanted", inner, den1, nil, newDen{from: "outer"}, inner, "", false},
+		{"the den around it, named", inner, den1, nil, newDen{name: "outer"}, outer, "outer", true},
+		{"kept data", filepath.Join(inner, "src"), den1, left2, newDen{}, inner, "inner", false},
+		{"kept data of the outer project", inner, nil, left1, newDen{}, inner, "", false},
+		{"a plain folder", filepath.Join(outer, "src"), den1, left2, newDen{name: "x"}, outer, "outer", false},
+		{"the folder of the compose file", filepath.Join(outer, "deploy"), nil, nil, newDen{}, outer, "", false},
+		{"the same with a den", filepath.Join(outer, "deploy"), den1, nil, newDen{name: "x"}, outer, "outer", false},
+		{"the same with kept data", filepath.Join(outer, "deploy"), nil, left1, newDen{}, outer, "outer", false},
+	} {
+		p := project{dens: c.dens, left: c.left}
+		p.locate(c.from)
+		p = p.split(c.o)
+		if p.dir != c.dir || p.found.Name != c.found || (p.inner != "") != c.inner {
+			t.Errorf("%s: %s with den %q, inner %q", c.name, p.dir, p.found.Name, p.inner)
+		}
+	}
+
+	// The same said by a command.
+	if err := os.Remove(filepath.Join(outer, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	deploy := filepath.Join(outer, "deploy")
+	if got := projectDir(deploy); got != deploy {
+		t.Errorf("a folder with a compose file: %s", got)
+	}
+	put(t, filepath.Join(outer, "stackden.toml"), `up = "docker compose -f deploy/compose.yaml up -d"`)
+	if got := projectDir(deploy); got != outer {
+		t.Errorf("a folder with the compose file of a command: %s", got)
+	}
+	put(t, filepath.Join(deploy, "stackden.toml"), "")
+	if got := projectDir(deploy); got != deploy {
+		t.Errorf("a folder with settings of its own: %s", got)
+	}
+}
+
 func TestBrokenWorktree(t *testing.T) {
 	main, linked := worktree(t)
 	if err := os.Rename(main, main+"-now"); err != nil {
@@ -259,6 +318,9 @@ func TestObjection(t *testing.T) {
 			t.Errorf("from %q: %q", cwd, msg)
 		}
 	}
+	if msg := objection(dens, guard.Hit{Dir: main, Cwd: main, Args: up, Link: "/x/link"}); !strings.Contains(msg, "Write "+main+" in place of /x/link.") {
+		t.Errorf("a path through a link: %q", msg)
+	}
 	// The compose file, and so the den, is in a folder of the repository.
 	put(t, filepath.Join(main, "api", "compose.yaml"), "services: {}")
 	put(t, filepath.Join(linked, "api", "compose.yaml"), "services: {}")
@@ -346,6 +408,30 @@ func TestApprovalKey(t *testing.T) {
 	}
 	if approvalKey(a) != approvalKey(b) {
 		t.Errorf("worktrees of a bare repository: %s and %s", approvalKey(a), approvalKey(b))
+	}
+}
+
+func TestEndedBySignal(t *testing.T) {
+	for script, want := range map[string]bool{"exit 0": false, "exit 1": false, "exit 137": false, "exit 130": true, "exit 143": true, "kill -PIPE $$": true, "kill -KILL $$": true} {
+		if got := endedBySignal(exec.Command("bash", "-c", script).Run()); got != want {
+			t.Errorf("%s: %v", script, got)
+		}
+	}
+}
+
+func TestEndOn(t *testing.T) {
+	ctx, stop := endOn(t.Context(), syscall.SIGUSR1)
+	defer stop()
+	a := &app{ctx: ctx}
+	if a.signal() != 0 {
+		t.Error("no signal yet")
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
+		t.Fatal(err)
+	}
+	<-ctx.Done()
+	if a.signal() != syscall.SIGUSR1 {
+		t.Errorf("ended by %v", a.signal())
 	}
 }
 

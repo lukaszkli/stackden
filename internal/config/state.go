@@ -97,6 +97,7 @@ func Lock(ctx context.Context, name string, waiting func()) (unlock func(), err 
 type Kept struct {
 	Dir     string    `json:"dir"`
 	DirID   string    `json:"dir_id,omitempty"`  // see api.LastingID
+	Tree    string    `json:"tree,omitempty"`    // see den.TreeID
 	Project string    `json:"project,omitempty"` // see den.Spec
 	Memory  string    `json:"memory,omitempty"`
 	GPU     bool      `json:"gpu,omitempty"`

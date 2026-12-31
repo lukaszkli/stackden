@@ -239,7 +239,10 @@ func TestPortComesBack(t *testing.T) {
 		t.Errorf("the connection was closed: %v", err)
 	}
 	f.sync([]api.Den{oneDen("a", port), oneDen("b", port+1)}, ends, nil)
-	if _, kept := f.open[fixed].conns[theirs]; !open(port) || !open(fixed) || !kept {
+	f.mu.Lock()
+	_, kept := f.open[fixed].conns[theirs]
+	f.mu.Unlock()
+	if !open(port) || !open(fixed) || !kept {
 		t.Error("the port did not come back")
 	}
 
