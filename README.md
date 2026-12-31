@@ -2,6 +2,8 @@
 
 **Every project and every branch gets its own localhost.**
 
+![Animation: three agents want port 3000, only one gets it. With stackden all three run, and "stackden use" switches which one localhost:3000 shows.](docs/demo.gif)
+
 One agent builds a new checkout for your shop. Another one reviews a pull request in the same shop. A third one fixes a bug
 in your blog. All three need a web server on port 3000 and a database on 5432, and all three have them, at the same time.
 Nobody waits, nobody changes a port, and nobody touches anyone else's data. You choose which one you see in your browser.
