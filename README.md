@@ -1,107 +1,116 @@
 # stackden
 
-stackden runs each checkout of a project in its own Docker daemon. Two copies of the same Compose stack can be up at
-once, with the same ports, container names and volumes, and you don't change the compose file.
+**Give every coding agent its own copy of your whole stack.**
+
+One agent builds the login page. A second one reviews a pull request. A third one chases a bug in the checkout. They work on
+the same project at the same moment, and each of them has the complete app running: web server, workers, database. No port
+conflicts, and no agent's migration breaks another agent's data.
+
+You sit in front of one browser and switch between them:
 
 ```
-$ cd ~/shop && stackden up
-shop  running  branch main  /home/me/shop
+$ stackden ls
+DEN              STATE     SERVICES    MEMORY   BRANCH            DIRECTORY
+shop *           running   2 of 2 up   100 MB   main              /home/me/shop
+shop-login       running   2 of 2 up   100 MB   login             /home/me/shop-login
+shop-review      running   2 of 2 up   100 MB   review-checkout   /home/me/shop-review
+
+$ stackden use shop-review
+shop-review  running  branch review-checkout  /home/me/shop-review
 
 SERVICE   STATE     OPEN ON THIS MACHINE    PORT IN THE DEN
 db        healthy   localhost:5432          5432
 web       running   http://localhost:3000   3000
-
-$ cd ~/shop-login && stackden up --from shop
-shop-login  running  branch login  /home/me/shop-login
-
-SERVICE   STATE     OPEN ON THIS MACHINE     PORT IN THE DEN
-db        healthy   localhost:21003          5432
-web       running   http://localhost:21004   3000
 ```
 
-The second copy is a git worktree that started with a copy of the first one's database. `stackden use` moves ports
-3000 and 5432 to it when something insists on the original numbers, such as an OAuth redirect.
-
-It is meant for people who run several coding agents on one repository, and works just as well without any agent.
+Now `localhost:3000` shows the reviewer's version. One more command, or one click in the dashboard, and it shows yours again.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
-  <img alt="The dashboard: three dens with their services, states and addresses" src="docs/dashboard-light.png">
+  <img alt="The dashboard: three dens of one project with their services, states and addresses" src="docs/dashboard-light.png">
 </picture>
 
-## What you get
+Each copy lives in a **den**: a container with a Docker daemon of its own. Your compose file runs in there exactly as it is.
 
-- **Nothing to add to the project.** No config file, no second compose file, no rewritten ports.
-- **Databases outlive the den.** `stackden rm` keeps them, and the next `stackden up` in the same directory uses them again.
-  Only `--purge` deletes them.
-- **A copy of a database in one command.** `stackden up --from shop` starts a branch with real data, and nothing you do there
-  reaches the original.
-- **Stacks come back after a crash.** A den cleans up what a killed Docker daemon leaves behind, which matters on WSL2.
-- **Agents know where they are.** They get the den's name and current URLs, and a Compose command aimed at the wrong
-  Docker daemon is stopped before it runs.
-- **One dashboard for all of it,** with logs, start and stop, and a button that moves the original ports.
+## When it comes in handy
 
-## Install
+- **Several agents at once.** Give each one a git worktree and a den. They start, stop, rebuild and migrate whatever they
+  like without noticing each other.
+- **Reviewing while you work.** Open a colleague's branch, or an agent's, as a running app. Your own stack stays up.
+- **Trying something risky.** `stackden up --from shop` starts with a copy of your database. If the migration goes wrong,
+  throw the den away. The original never knew.
+- **Several projects a day.** They all want ports 3000 and 5432. They can all have them.
+- **Picking up where you left off.** Stop a den and its memory is free. Start it next week and the data is still there.
 
-You need Linux or WSL2 with [Docker Engine](https://docs.docker.com/engine/install/) and cgroup v2, which is the default
-on current distributions. Docker Desktop and macOS are not supported yet.
+## Ready for agents
+
+```
+stackden agent install
+```
+
+You don't have to explain any of this to your agent, or paste rules into every project. After this one command:
+
+- **It knows where it is.** Every Claude Code session and subagent starts with the name of its den, the state of the services
+  and the URLs that work right now, so the link it gives you opens the right app.
+- **It is kept from starting the stack in the wrong place.** A `docker compose up` aimed at your host is stopped before it
+  runs, and the agent gets the correct command back.
+- **It gets answers it can use.** Every error names the next command to try. There is `--json`, there are fixed exit codes, and
+  output stays short unless something fails.
+- **Long builds and test runs survive.** `stackden job start test npm test` keeps going when the session ends, and keeps its
+  log and exit code.
+
+Claude Code gets a plugin. Codex, Gemini CLI and other agents that read `~/.agents/skills` get a skill.
+[More about agents](docs/agents.md).
+
+## Get started
+
+You need Linux or WSL2 with [Docker Engine](https://docs.docker.com/engine/install/).
 
 ```
 curl -fsSL https://raw.githubusercontent.com/lukaszkli/stackden/main/install.sh | sh
 stackden doctor
 ```
 
-The script puts one binary in `~/.local/bin`. `go install github.com/lukaszkli/stackden@latest` works too.
-
 Then, in any project with a compose file:
 
 ```
+cd ~/shop
 stackden up
 ```
 
-There is nothing to configure and nothing to add to the repository. The first start downloads the den image (about
-750 MB on disk, once).
+That is all. No config file, nothing to add to the repository. For a second copy with the same data:
+
+```
+git worktree add ../shop-login -b login
+cd ../shop-login
+stackden up --from shop --pause-source
+```
+
+`--pause-source` stops the first den for the few seconds the copy takes.
 
 ## Everyday use
 
 ```
-stackden exec docker compose logs web      # any command, in the directory you are in
+stackden exec docker compose logs web         # any command, in the directory you are in
 stackden exec 'npm run migrate && npm test'
-stackden status                            # what runs, on which URLs, what is broken
-stackden stop                              # free the memory, keep everything
-stackden rm                                # remove the den, keep its databases
+stackden status                               # what runs, on which URLs, what is broken
+stackden stop                                 # free the memory, keep everything
+stackden rm                                   # remove the den, keep its databases
 ```
 
-You keep editing files and using git on the host. The project is mounted in the den at the same path, so error messages
-and stack traces point at real files. `stackden help` lists all commands.
-
-## With coding agents
-
-```
-stackden agent install
-```
-
-This teaches the agents on your machine, not your repositories. Claude Code gets a plugin that does two things:
-
-- Every session and subagent is told which den the project uses and which URLs work right now.
-- `docker compose up` aimed at the host is stopped, and the agent gets the command to run instead.
-
-Codex, Gemini CLI and other agents that read `~/.agents/skills` get the same instructions as a skill.
-[More about agents](docs/agents.md).
+You keep editing files and using git as always. The project has the same path inside, so error messages and stack traces
+point at real files. After a crash or a reboot, `stackden up` brings everything back. `stackden help` lists all commands.
 
 ## What it costs
 
 Measured on WSL2 with Docker 28: a new den is ready in 1.3 seconds and uses about 52 MB of memory before your containers.
-Each den has its own copy of your images, so a stack with 5 GB of images takes 5 GB per den. Images your host's Docker
-already has are copied from there instead of being downloaded.
+The den image takes 750 MB on disk, once. Each den keeps its own copy of your project's images; those your Docker already has
+are copied, not downloaded.
 
-## What it does not do
+## Good to know
 
-**A den is not a sandbox.** It is a privileged container. It keeps projects from getting in each other's way, and it
-does not protect your machine from code you don't trust. If you need that, use a virtual machine.
-
-It also doesn't help if your services call each other through hard-coded host ports from outside the den, or if all
-copies must share one database.
+- A den is a privileged container. It keeps projects out of each other's way. It is not a sandbox for code you don't trust.
+- Docker Desktop and macOS are not supported yet.
 
 ## Why I built this
 
@@ -112,8 +121,8 @@ crash has more tests here than anything else.
 
 ## Documentation
 
-- [Git worktrees and Docker Compose](docs/worktrees.md)
 - [Coding agents](docs/agents.md)
+- [Git worktrees and Docker Compose](docs/worktrees.md)
 - [Configuration: stackden.toml](docs/configuration.md)
 - [WSL2](docs/wsl.md)
 - [Troubleshooting](docs/troubleshooting.md)
