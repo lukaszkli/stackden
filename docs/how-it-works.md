@@ -46,8 +46,8 @@ is in another directory and still has to find its volumes. So each den keeps a l
 their data, and `docker compose` in the den gives every stack the name it had before. A name from `-p`, from the environment
 of the command or from the compose file always wins. `stackden exec docker compose ls --all` shows the names.
 
-Containers remember the directory they were made for. After a copy or a move they do not start on their own any more, and the
-next `stackden up` replaces them.
+Containers remember the directory they were made for. After a copy or a move they do not start on their own any more. The next
+`stackden up` replaces the ones of your stack. Containers from a plain `docker run` stay stopped until you start them.
 
 An upgrade sets the old container aside until the new one works, and brings it back if it does not. Commands that change
 the same den wait for each other.
