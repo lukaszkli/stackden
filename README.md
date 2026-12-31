@@ -91,22 +91,16 @@ does not protect your machine from code you don't trust. If you need that, use a
 It also doesn't help if your services call each other through hard-coded host ports from outside the den, or if all
 copies must share one database.
 
-## Alternatives
+## How it differs
 
-As of December 2026:
+- **Nothing to add to the project.** No config file, no second compose file, no rewritten ports.
+- **Databases outlive the den.** `stackden rm` keeps them, and the next `stackden up` in the same directory uses them again.
+  Only `--purge` deletes them.
+- **Stacks come back after a crash.** A den cleans up what a killed Docker daemon leaves behind, which matters on WSL2.
+- **Agents know where they are.** They get the den's name and current URLs, and a Compose command aimed at the wrong
+  Docker daemon is stopped before it runs.
 
-- [Coasts](https://github.com/coast-guard/coasts) has the same architecture and more features, such as services shared
-  between copies and macOS support. It needs a config file in the project and a background service.
-- [worktree-compose](https://github.com/mostafasudo/worktree-compose) stays on the host's Docker daemon and rewrites
-  ports and names for each worktree. That needs less disk and no privileged container, as long as your compose file
-  has nothing it cannot rewrite.
-- [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) run the agent itself in a small virtual machine. That is real
-  isolation. On Linux it needs KVM, and you have to sign in to Docker.
-- [Dev Containers](https://github.com/devcontainers/features/tree/main/src/docker-in-docker) with docker-in-docker fit
-  if your editor should live in the container as well.
-
-stackden's own choices are: no required config, databases that survive removing a den, and stacks that come back after WSL
-crashes.
+There is a [comparison with other tools](docs/comparison.md).
 
 ## Why I built this
 
@@ -123,5 +117,6 @@ crash has more tests here than anything else.
 - [WSL2](docs/wsl.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [How it works](docs/how-it-works.md)
+- [Comparison with other tools](docs/comparison.md)
 
 MIT license. Bug reports are welcome; please include the output of `stackden doctor`.
