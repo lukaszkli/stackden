@@ -3,10 +3,23 @@
 **Give every coding agent its own copy of your whole stack.**
 
 One agent builds the login page. A second one reviews a pull request. A third one chases a bug in the checkout. They work on
-the same project at the same moment, and each of them has the complete app running: web server, workers, database. No port
-conflicts, and no agent's migration breaks another agent's data.
+the same project at the same moment, and each of them has the complete app running: web server, workers, database.
 
-You sit in front of one browser and switch between them:
+## The problem
+
+Your project runs on localhost, and there is only one localhost.
+
+- **Ports.** Start the project a second time and you get `Bind for 0.0.0.0:3000 failed: port is already allocated`. So the
+  second agent waits, or stops the first one's containers to get its own running.
+- **Changing the port doesn't really help.** The login redirect, the CORS settings and the frontend's API address still say
+  3000. You end up maintaining a second configuration, and sooner or later it lands in a commit.
+- **One database for everybody.** One agent runs a migration, and another one's tests fail for no reason it can see.
+- **You lose track.** Is the page you are looking at from the branch you think it is?
+
+## With stackden
+
+Every copy of the project gets its own **den**: a container with a Docker daemon of its own. Inside, port 3000 is free, the
+database is private and your compose file runs exactly as it is. You sit in front of one browser and switch between them:
 
 ```
 $ stackden ls
@@ -29,8 +42,6 @@ Now `localhost:3000` shows the reviewer's version. One more command, or one clic
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
   <img alt="The dashboard: three dens of one project with their services, states and addresses" src="docs/dashboard-light.png">
 </picture>
-
-Each copy lives in a **den**: a container with a Docker daemon of its own. Your compose file runs in there exactly as it is.
 
 ## When it comes in handy
 
