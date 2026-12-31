@@ -10,6 +10,11 @@ Nobody waits, nobody changes a port, and nobody touches anyone else's data. You 
 
 There is only one localhost, and everything you work on wants it.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/problem-dark.svg">
+  <img alt="Two versions of a shop and a blog all want ports 3000 and 5432 on the same localhost. Only the first one gets them." src="docs/problem-light.svg">
+</picture>
+
 **Different projects want the same ports.** The shop, the blog and the admin panel all start on 3000, with Postgres on 5432.
 To work on one, you stop another.
 
@@ -29,8 +34,12 @@ With one project at a time, this is a nuisance. With several agents, it decides 
 Each copy of each project gets a **den**: a container with a Docker daemon of its own. In there port 3000 is free, the
 database is private, and your compose file runs exactly as it is.
 
-Outside, you switch between dens with one command. Here is one project in three versions; another project is simply one more
-line in the list:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dens-dark.svg">
+  <img alt="Each copy runs in its own den with its own ports 3000 and 5432. localhost:3000 leads to the den you choose, the others stay reachable at their own addresses." src="docs/dens-light.svg">
+</picture>
+
+In the terminal it looks like this, here with one project in three versions:
 
 ```
 $ stackden ls
