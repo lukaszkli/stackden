@@ -330,7 +330,11 @@ func TestInterruptedCopy(t *testing.T) {
 	one := filepath.Join(root, "e2e-cut-one")
 	sh(t, root, "cp -r e2e-cut e2e-cut-one")
 	purge(t, root, "e2e-cut-one")
-	for sig, moment := range map[syscall.Signal]string{syscall.SIGINT: "stopping den", syscall.SIGTERM: "copying the data"} {
+	for _, c := range []struct {
+		sig    syscall.Signal
+		moment string
+	}{{syscall.SIGINT, "stopping den"}, {syscall.SIGTERM, "copying the data"}, {syscall.SIGINT, "starting den"}} {
+		sig, moment := c.sig, c.moment
 		cmd := exec.Command(*bin, "up", "--from", "e2e-cut", "--pause-source")
 		cmd.Dir = one
 		errs, err := cmd.StderrPipe()
@@ -349,11 +353,11 @@ func TestInterruptedCopy(t *testing.T) {
 			}
 		}
 		if err := cmd.Wait(); err == nil {
-			t.Errorf("%v: the copy was not interrupted:\n%s", sig, said)
+			t.Errorf("%v at %q: the copy was not interrupted:\n%s", sig, moment, said)
 		}
-		allUp(t, src, fmt.Sprintf("after %v during a copy", sig))
+		allUp(t, src, fmt.Sprintf("after %v at %q", sig, moment))
 		if left := sh(t, root, "docker volume ls -q --filter label=stackden.den=e2e-cut-one; docker ps -aq --filter label=stackden.copying=e2e-cut"); left != "" {
-			t.Errorf("%v: an interrupted copy left %s", sig, left)
+			t.Errorf("%v at %q: an interrupted copy left %s", sig, moment, left)
 		}
 		orders(t, src, 1)
 	}
@@ -392,16 +396,51 @@ func TestCopies(t *testing.T) {
 	orders(t, one, 1)
 
 	renamed, moved := filepath.Join(root, "e2e-renamed"), filepath.Join(root, "elsewhere", "e2e-two")
-	sh(t, root, "mkdir elsewhere; mv e2e-one e2e-renamed; mv e2e-two elsewhere/")
-	ok(t, renamed, "up", "--name", "e2e-one", "--adopt")
+	sh(t, root, "mkdir elsewhere; mv e2e-one e2e-renamed; cp -r e2e-two elsewhere/ && rm -r e2e-two")
+	// A renamed directory is recognised, one on another disk is not.
+	fails(t, 3, "moved here", renamed, "exec", "true")
+	ok(t, renamed, "up")
 	orders(t, renamed, 1)
+	if s := look(t, renamed); s.Name != "e2e-one" {
+		t.Errorf("the project got the den %s", s.Name)
+	}
 	fails(t, 1, "--name e2e-two --adopt", moved, "up")
-	ok(t, moved, "up", "--adopt")
+	// Somebody starts with a new den first. Its empty data must not win later.
+	purge(t, root, "e2e-a-new")
+	ok(t, moved, "up", "--name", "e2e-a-new")
+	fails(t, 2, "stackden rm e2e-a-new", moved, "up", "--name", "e2e-two", "--adopt")
+	ok(t, moved, "rm")
+	ok(t, moved, "up", "--name", "e2e-two", "--adopt")
 	orders(t, moved, 1)
 	ok(t, moved, "rm")
 	ok(t, moved, "up")
 	orders(t, moved, 1)
 	fails(t, 3, "no kept data", src+"/..", "up", "--name", "e2e-nothing", "--adopt")
+}
+
+// TestLayouts copies and moves a project whose compose file is in a folder. Compose
+// names its volumes after that folder and not after the project.
+func TestLayouts(t *testing.T) {
+	src := shop(t, "e2e-layout")
+	sh(t, src, `mkdir docker; mv compose.yaml docker/; sed -i 's|build: ./web|build: ../web|' docker/compose.yaml; echo COMPOSE_FILE=docker/compose.yaml > .env`)
+	root := filepath.Dir(src)
+	copied, renamed := filepath.Join(root, "e2e-layout-two"), filepath.Join(root, "e2e-layout-three")
+	sh(t, root, "cp -r e2e-layout e2e-layout-two")
+	purge(t, root, "e2e-layout-two")
+	ok(t, src, "up")
+	order(t, src)
+	ok(t, src, "stop")
+	// This copy has its own idea of the project name.
+	sh(t, copied, "echo COMPOSE_PROJECT_NAME=mine >> .env")
+	ok(t, copied, "up", "--from", "e2e-layout")
+	orders(t, copied, 1)
+	ok(t, copied, "rm")
+	sh(t, root, "mv e2e-layout-two e2e-layout-three")
+	ok(t, renamed, "up")
+	orders(t, renamed, 1)
+	if s := look(t, renamed); s.Name != "e2e-layout-two" || len(s.Services) != 2 {
+		t.Errorf("after a move: %+v", s)
+	}
 }
 
 func TestWorktree(t *testing.T) {
@@ -415,11 +454,26 @@ func TestWorktree(t *testing.T) {
 
 	fails(t, 3, "--from e2e-tree", linked, "status")
 	fails(t, 2, "--pause-source", linked, "up", "--from", "e2e-tree")
+	ok(t, dir, "job", "start", "tests", "sleep 4245")
+	fails(t, 1, "stackden job wait tests --den e2e-tree", linked, "up", "--from", "e2e-tree", "--pause-source")
+	ok(t, dir, "job", "stop", "tests")
+	if out := ok(t, dir, "job", "ls"); !strings.Contains(out, "stopped") || !strings.Contains(out, time.Now().Format("2006-01-02 15:")) {
+		t.Errorf("a stopped job:\n%s", out)
+	}
+
+	// The branch has other code, and the images of the copy are from the first one.
+	sh(t, linked, "sed -i 's/orders: /branch: /' web/page.sh")
 	ok(t, linked, "up", "--from", "e2e-tree", "--pause-source")
-	orders(t, linked, 1)
-	order(t, linked)
-	orders(t, linked, 2)
+	if got := fetch(t, "GET", look(t, linked).url("web")+"/"); got != "branch: 1" {
+		t.Errorf("the copy does not run the code of its branch: %q", got)
+	}
+	if got := fetch(t, "POST", look(t, linked).url("web")+"/order"); got != "branch: 2" {
+		t.Errorf("an order in the copy: %q", got)
+	}
 	orders(t, dir, 1)
+	if out := run(t, linked, "up").err; strings.Contains(out, "--build") {
+		t.Errorf("the images are built again and again:\n%s", out)
+	}
 	if got := ok(t, linked, "exec", "cat .env && git branch --show-current"); got != "COLOR=red\nlogin\n" {
 		t.Errorf("worktree in the den: %q", got)
 	}
@@ -462,6 +516,32 @@ func TestExec(t *testing.T) {
 		t.Errorf("an interrupted command keeps running: %s", r.out)
 	}
 
+	// The same when the reader of the output goes away, or Ctrl-C comes at once.
+	if got := sh(t, dir, *bin+" exec yes | head -1"); got != "y" {
+		t.Errorf("exec into head: %q", got)
+	}
+	if r := run(t, dir, "exec", "pgrep", "-x", "yes"); r.code == 0 {
+		t.Errorf("a command without a reader keeps running: %s", r.out)
+	}
+	for _, wait := range []time.Duration{0, 30, 60, 90} {
+		cmd = exec.Command(*bin, "exec", "sleep", "4246")
+		cmd.Dir = dir
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20*time.Millisecond + wait*time.Millisecond)
+		start := time.Now()
+		_ = cmd.Process.Signal(syscall.SIGINT)
+		if _ = cmd.Wait(); time.Since(start) > 8*time.Second {
+			t.Errorf("SIGINT after %d ms was lost", wait+20)
+		}
+	}
+	if r := run(t, dir, "exec", "pgrep", "-x", "sleep"); r.code == 0 {
+		t.Errorf("a command interrupted at its start keeps running: %s", r.out)
+	}
+	// nohup says that the end of the terminal does not matter.
+	sh(t, dir, "nohup "+*bin+" exec 'sleep 3; touch ran-nohup' >/dev/null 2>&1 & sleep 1; kill -HUP $!; wait $!; test -e ran-nohup")
+
 	// From a terminal into a pipe or a file, and without any terminal.
 	pty := func(command string) string {
 		return sh(t, dir, "timeout 20 script -qec "+fmt.Sprintf("%q", command)+" /dev/null </dev/null | tr -d '\\r'")
@@ -493,7 +573,15 @@ func TestExec(t *testing.T) {
 		t.Error("job logs -f ignores SIGTERM")
 		_ = cmd.Process.Kill()
 	}
+	if r := run(t, dir, "exec", "timeout 2 stackden job wait long; echo $?; timeout 2 stackden job logs -f long; echo $?"); r.out != "124\n124\n" {
+		t.Errorf("inside a den, jobs cannot be waited for with a limit: %+v", r)
+	}
 	ok(t, dir, "job", "stop", "long")
+	ok(t, dir, "exec", `for i in $(seq 20); do stackden job start short sleep 4247 >/dev/null && stackden job stop short || exit 1; done`)
+	fails(t, 125, "no job named", dir, "job", "wait", "nope")
+	if got := ok(t, dir, "exec", "-e", "A=outer", `stackden exec -e A=inner env | grep -c ^A=; stackden exec -e A=inner printenv A`); got != "1\ninner\n" {
+		t.Errorf("a variable set twice: %q", got)
+	}
 
 	// A quick job is over before anybody waits for it. That is not a failure.
 	ok(t, dir, "exec", `for i in $(seq 60); do stackden job start q true >/dev/null && stackden job wait q || exit 1; done`)
@@ -533,6 +621,12 @@ func TestSameMoment(t *testing.T) {
 		}
 	}
 	orders(t, dir, 0)
+
+	// A service that crashes as soon as it runs is not reported as running.
+	sh(t, dir, `sed -i 's/^  db:/  crash:\n    image: postgres:17-alpine\n    entrypoint: sh -c "sleep 0.5; exit 3"\n&/' compose.yaml`)
+	if out := ok(t, dir, "up"); !strings.Contains(out, "crash is exited (3)") {
+		t.Errorf("up does not notice a crash:\n%s", out)
+	}
 
 	// Another user of the machine gets nothing from the dashboard.
 	url := strings.TrimSpace(ok(t, dir, "dash"))

@@ -12,9 +12,12 @@ import (
 
 // Hit is a compose command that targets the host's daemon.
 type Hit struct {
-	Dir  string   // directory the command would run in
+	Dir  string   // directory of the project the command is about
+	Cwd  string   // directory the command would run in, if known
 	Args []string // the command itself, for example docker compose up -d
-	Env  bool     // has variables in front of it, as in FOO=1 docker compose up
+	Name string   // its part that names Compose, for example /usr/bin/docker compose
+	Env  bool     // gets variables from the command line, as in FOO=1 docker compose up
+	Sudo bool     // runs through sudo
 }
 
 // harmless compose subcommands never reach a daemon or only print information
@@ -35,18 +38,27 @@ func find(command, cwd string, depth int) []Hit {
 	if err != nil {
 		return nil
 	}
-	w := walker{dir: cwd, depth: depth}
+	w := walker{scope: scope{dir: cwd}, depth: depth}
 	w.stmts(file.Stmts)
 	return w.hits
 }
 
-// walker follows the commands in order and keeps track of `cd`. An empty dir
-// means the directory is no longer known.
+// walker follows the commands in order and keeps track of `cd` and `export`.
 type walker struct {
-	dir   string
+	scope
 	depth int
 	hits  []Hit
 }
+
+// scope is what a subshell inherits but cannot change for others.
+type scope struct {
+	dir string // empty when it is no longer known
+	env bool   // the script exports variables
+	off bool   // the user says which daemon to use
+}
+
+// chooses lists the variables that say where a command goes.
+var chooses = map[string]bool{"STACKDEN_GUARD": true, "DOCKER_HOST": true, "DOCKER_CONTEXT": true}
 
 func (w *walker) stmts(list []*syntax.Stmt) {
 	for _, s := range list {
@@ -61,6 +73,11 @@ func (w *walker) stmt(s *syntax.Stmt) {
 	switch c := s.Cmd.(type) {
 	case *syntax.CallExpr:
 		w.call(c)
+	case *syntax.DeclClause:
+		if v := c.Variant.Value; v == "export" || v == "declare" || v == "typeset" {
+			w.assign(c.Args)
+			w.env = w.env || v == "export"
+		}
 	case *syntax.BinaryCmd:
 		if c.Op == syntax.Pipe || c.Op == syntax.PipeAll {
 			w.nested(func() { w.stmt(c.X) })
@@ -88,36 +105,47 @@ func (w *walker) stmt(s *syntax.Stmt) {
 	}
 }
 
-// nested runs f without letting its `cd` leak out.
+// nested runs f without letting its changes leak out.
 func (w *walker) nested(f func()) {
-	dir := w.dir
+	outer := w.scope
 	f()
-	w.dir = dir
+	w.scope = outer
+}
+
+// assign notes variables that say where the commands after them go.
+func (w *walker) assign(list []*syntax.Assign) {
+	for _, a := range list {
+		w.off = w.off || a.Name != nil && chooses[a.Name.Value]
+	}
 }
 
 func (w *walker) call(c *syntax.CallExpr) {
-	for _, a := range c.Assigns {
-		if a.Name == nil {
-			continue
-		}
-		switch a.Name.Value {
-		case "STACKDEN_GUARD", "DOCKER_HOST", "DOCKER_CONTEXT":
-			return // the user says where this goes
-		}
+	if len(c.Args) == 0 {
+		w.assign(c.Assigns)
+		return
+	}
+	outer := w.scope
+	w.assign(c.Assigns)
+	off := w.off
+	w.off = outer.off // it was for this command only
+	if off {
+		return
 	}
 	args, known := literals(c.Args)
 	before := len(w.hits)
-	w.argv(args, known)
+	how := w.argv(args, known)
 	for i := range w.hits[before:] {
-		w.hits[before+i].Env = w.hits[before+i].Env || len(c.Assigns) > 0 && len(c.Args) > 0
+		h := &w.hits[before+i]
+		h.Env = h.Env || len(c.Assigns) > 0 || w.env || how.env
+		h.Sudo = h.Sudo || how.sudo
 	}
 }
 
 // argv handles one command. known is how many leading words are plain text.
-func (w *walker) argv(args []string, known int) {
-	args, known, ok := unwrap(args, known)
+func (w *walker) argv(args []string, known int) (how wrapping) {
+	args, known, how, ok := unwrap(args, known)
 	if !ok || known == 0 {
-		return
+		return how
 	}
 	switch filepath.Base(args[0]) {
 	case "cd":
@@ -129,11 +157,12 @@ func (w *walker) argv(args []string, known int) {
 	case "docker":
 		rest, ok := skipDockerFlags(args[1:known])
 		if ok && len(rest) > 0 && rest[0] == "compose" {
-			w.compose(args, rest[1:])
+			w.compose(args, known-len(rest)+1, known)
 		}
 	case "docker-compose":
-		w.compose(args, args[1:known])
+		w.compose(args, 1, known)
 	}
+	return how
 }
 
 func (w *walker) chdir(args []string, known int) {
@@ -153,8 +182,9 @@ var valueFlags = map[string]bool{
 	"--project-directory": true, "--progress": true, "--ansi": true, "--parallel": true,
 }
 
-func (w *walker) compose(full, rest []string) {
-	dir := w.dir
+// compose handles a Compose command. Its name takes up the first words of full.
+func (w *walker) compose(full []string, name, known int) {
+	dir, rest := w.dir, full[name:known]
 	for len(rest) > 0 && strings.HasPrefix(rest[0], "-") {
 		flag, value, inline := strings.Cut(rest[0], "=")
 		skip := 1
@@ -182,7 +212,7 @@ func (w *walker) compose(full, rest []string) {
 			return
 		}
 	}
-	w.hits = append(w.hits, Hit{Dir: dir, Args: full})
+	w.hits = append(w.hits, Hit{Dir: dir, Cwd: w.dir, Args: full, Name: strings.Join(full[:name], " ")})
 }
 
 func resolve(base, p string) string {
@@ -216,8 +246,11 @@ func skipDockerFlags(args []string) ([]string, bool) {
 	return args, true
 }
 
+// wrapping is what unwrap found in front of a command.
+type wrapping struct{ env, sudo bool }
+
 // unwrap removes commands that only run another command.
-func unwrap(args []string, known int) ([]string, int, bool) {
+func unwrap(args []string, known int) (_ []string, _ int, how wrapping, ok bool) {
 	drop := func(n int) bool {
 		if n > known || n >= len(args) {
 			return false
@@ -230,14 +263,18 @@ func unwrap(args []string, known int) ([]string, int, bool) {
 		switch name {
 		case "sudo", "env", "nohup", "time", "nice", "command", "exec", "stdbuf", "timeout":
 		default:
-			return args, known, true
+			return args, known, how, true
 		}
+		how.sudo = how.sudo || name == "sudo"
 		if !drop(1) {
-			return nil, 0, false
+			return nil, 0, how, false
 		}
-		for known > 0 && (strings.HasPrefix(args[0], "-") || name == "env" && strings.Contains(args[0], "=")) {
-			if strings.HasPrefix(args[0], "STACKDEN_GUARD=") || strings.HasPrefix(args[0], "DOCKER_HOST=") {
-				return nil, 0, false
+		for known > 0 && (strings.HasPrefix(args[0], "-") || (name == "env" || name == "sudo") && strings.Contains(args[0], "=")) {
+			if v, _, ok := strings.Cut(args[0], "="); ok && !strings.HasPrefix(v, "-") {
+				if chooses[v] {
+					return nil, 0, how, false
+				}
+				how.env = true
 			}
 			takesValue := name == "sudo" && (args[0] == "-u" || args[0] == "-g") ||
 				name == "nice" && args[0] == "-n" ||
@@ -248,14 +285,14 @@ func unwrap(args []string, known int) ([]string, int, bool) {
 				n = 2
 			}
 			if !drop(n) {
-				return nil, 0, false
+				return nil, 0, how, false
 			}
 		}
 		if name == "timeout" && !drop(1) { // the duration
-			return nil, 0, false
+			return nil, 0, how, false
 		}
 	}
-	return nil, 0, false
+	return nil, 0, how, false
 }
 
 func inlineScript(args []string, known int) (string, bool) {

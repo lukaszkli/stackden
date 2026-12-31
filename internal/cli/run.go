@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -67,11 +68,19 @@ func commandLine(args []string) []string {
 }
 
 func replaceProcess(argv, env []string) error {
+	for _, e := range env {
+		// Appending would leave an earlier value in place, and some programs read that.
+		if k, v, ok := strings.Cut(e, "="); ok {
+			if err := os.Setenv(k, v); err != nil {
+				return err
+			}
+		}
+	}
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
 		return err
 	}
-	return syscall.Exec(path, argv, append(os.Environ(), env...))
+	return syscall.Exec(path, argv, os.Environ())
 }
 
 // execArgs builds a docker exec for the den's user. The caller's directory has
@@ -122,13 +131,13 @@ func (a *app) attach(d den.Den, stdin *os.File, env, argv []string) error {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	heed(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sig)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	done := make(chan struct{})
+	go func() { err = cmd.Wait(); close(done) }()
 	// Docker leaves a command running when its client goes away, so it is ended
 	// separately. With a full terminal, Docker passes Ctrl-C along itself.
 	var ending sync.WaitGroup
@@ -139,9 +148,16 @@ func (a *app) attach(d den.Den, stdin *os.File, env, argv []string) error {
 		}
 		once.Do(func() {
 			ending.Go(func() {
-				kill := a.docker("exec", d.ID, "stackden", "_kill", id)
+				name := map[os.Signal]string{syscall.SIGINT: "INT", syscall.SIGHUP: "HUP"}[s]
+				kill := a.docker("exec", d.ID, "stackden", "_kill", id, cmp.Or(name, "TERM"))
 				kill.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-				_ = kill.Run()
+				if kill.Run() == nil {
+					select {
+					case <-done:
+					case <-time.After(2 * time.Second):
+					}
+				}
+				_ = cmd.Process.Kill() // does nothing when the client has ended
 			})
 		})
 	}
@@ -149,11 +165,16 @@ func (a *app) attach(d den.Den, stdin *os.File, env, argv []string) error {
 		select {
 		case s := <-sig:
 			end(s)
-		case err := <-done:
+		case <-done:
 			select { // the client may have been faster than we are
 			case s := <-sig:
 				end(s)
 			default:
+			}
+			// Killed by a signal, the client says nothing about the command. That is how
+			// `stackden exec CMD | head` ends.
+			if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				end(syscall.SIGTERM)
 			}
 			ending.Wait()
 			return exitCode(err)
@@ -261,7 +282,8 @@ terminal closes, and their output and exit code are kept.
   stackden job start test 'npm ci && npm test'
   stackden job ls [--json]
   stackden job logs NAME [-f] [-n N]    -f ends when the job ends
-  stackden job wait NAME [-t SECONDS]   exit code of the job, or 124 on timeout
+  stackden job wait NAME [-t SECONDS]   exit code of the job, 124 on timeout, 125 if there
+                                        is no such job or it was cut off
   stackden job stop NAME
 
 Flags go before the command: stackden job start --den shop build make`
@@ -275,6 +297,7 @@ func (a *app) job(args []string) error {
 	verb, args := args[0], args[1:]
 	name := f.String("den", "", "den to use instead of the current directory's")
 	var send []string
+	asJSON := false
 	switch verb {
 	case "start":
 		// Everything after the job's name belongs to the command.
@@ -286,11 +309,10 @@ func (a *app) job(args []string) error {
 		}
 		send = append([]string{f.Arg(0)}, commandLine(f.Args()[1:])...)
 	case "ls":
-		asJSON := f.Bool("json", false, "print JSON")
+		f.BoolVar(&asJSON, "json", false, "print JSON")
 		if _, err := parse(f, args, 0); err != nil {
 			return err
 		}
-		send = []string{strconv.FormatBool(*asJSON)}
 	case "logs", "wait", "stop":
 		tail := f.Int("n", 100, "with logs: number of lines")
 		follow := f.Bool("f", false, "with logs: keep printing until the job ends")
@@ -311,17 +333,85 @@ func (a *app) job(args []string) error {
 	}
 	send = append([]string{verb}, send...)
 	if inDen() {
-		return jobInside(send)
+		if verb == "ls" {
+			return printJobs(inside.Jobs(), asJSON)
+		}
+		return jobInside(a.ctx, send)
 	}
 	d, err := a.running(*name)
 	if err != nil {
 		return err
 	}
+	if verb == "ls" {
+		jobs, err := a.jobs(d)
+		if err != nil {
+			return err
+		}
+		return printJobs(jobs, asJSON)
+	}
 	return a.attach(d, nil, nil, append([]string{"stackden", "_job"}, send...))
 }
 
-// jobInside carries out a job command prepared by job.
-func jobInside(args []string) error {
+// jobs lists the jobs of a running den.
+func (a *app) jobs(d den.Den) ([]api.Job, error) {
+	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
+	defer cancel()
+	out, err := a.dockerFor(ctx, "exec", d.ID, "stackden", "_job", "ls").Output()
+	if err != nil {
+		return nil, fmt.Errorf("cannot list the jobs of den %q: %w", d.Name, err)
+	}
+	var jobs []api.Job
+	return jobs, json.Unmarshal(out, &jobs)
+}
+
+// runningJobs names the jobs that end when the den is stopped.
+func (a *app) runningJobs(d den.Den) []string {
+	if d.State != "running" {
+		return nil
+	}
+	jobs, _ := a.jobs(d)
+	var names []string
+	for _, j := range jobs {
+		if j.State == "running" {
+			names = append(names, j.Name)
+		}
+	}
+	return names
+}
+
+func printJobs(jobs []api.Job, asJSON bool) error {
+	if asJSON {
+		return printJSON(jobs)
+	}
+	if len(jobs) == 0 {
+		fmt.Println("No jobs yet.")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(tw, "JOB\tSTATE\tSTARTED\tTOOK\tCOMMAND")
+	for _, j := range jobs {
+		start, _ := time.Parse(time.RFC3339, j.Started)
+		end := time.Now()
+		if j.Ended != "" {
+			end, _ = time.Parse(time.RFC3339, j.Ended)
+		}
+		state, took := j.State, end.Sub(start).Round(time.Second).String()
+		if j.State == "failed" {
+			state = fmt.Sprintf("failed (%d)", *j.ExitCode)
+		}
+		if j.State == "lost" {
+			took = ""
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", j.Name, state, start.Local().Format("2006-01-02 15:04"), took, j.Command)
+	}
+	return tw.Flush()
+}
+
+// jobInside carries out a job command in the den, as prepared by job.
+func jobInside(ctx context.Context, args []string) error {
+	if len(args) == 1 && args[0] == "ls" {
+		return json.NewEncoder(os.Stdout).Encode(inside.Jobs())
+	}
 	if len(args) < 2 {
 		return flag.ErrHelp
 	}
@@ -332,39 +422,12 @@ func jobInside(args []string) error {
 			return err
 		}
 		fmt.Printf("job %s started; follow it with `stackden job logs %s -f`, wait with `stackden job wait %s`\n", name, name, name)
-	case "ls":
-		jobs := inside.Jobs()
-		if name == "true" {
-			return json.NewEncoder(os.Stdout).Encode(jobs)
-		}
-		if len(jobs) == 0 {
-			fmt.Println("No jobs yet.")
-			return nil
-		}
-		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-		fmt.Fprintln(tw, "JOB\tSTATE\tSTARTED\tTOOK\tCOMMAND")
-		for _, j := range jobs {
-			start, _ := time.Parse(time.RFC3339, j.Started)
-			end := time.Now()
-			if j.Ended != "" {
-				end, _ = time.Parse(time.RFC3339, j.Ended)
-			}
-			state, took := j.State, end.Sub(start).Round(time.Second).String()
-			if j.State == "failed" {
-				state = fmt.Sprintf("failed (%d)", *j.ExitCode)
-			}
-			if j.State == "lost" {
-				took = ""
-			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", j.Name, state, start.Local().Format("2006-01-02 15:04"), took, j.Command)
-		}
-		return tw.Flush()
 	case "logs":
 		tail, _ := strconv.Atoi(args[2])
-		return inside.PrintJobLog(os.Stdout, name, tail, args[3] == "true")
+		return inside.PrintJobLog(ctx, os.Stdout, name, tail, args[3] == "true")
 	case "wait":
 		limit, _ := strconv.Atoi(args[4])
-		code, err := inside.WaitJob(name, time.Duration(limit)*time.Second)
+		code, err := inside.WaitJob(ctx, name, time.Duration(limit)*time.Second)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "stackden: %v\n", err)
 		}

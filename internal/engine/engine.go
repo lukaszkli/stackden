@@ -174,6 +174,7 @@ type Container struct {
 	Labels          map[string]string
 	State           string
 	Status          string
+	Created         int64 // unix time
 	Ports           []Port
 	NetworkSettings struct {
 		Networks map[string]struct{ IPAddress string }

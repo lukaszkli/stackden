@@ -89,6 +89,8 @@ func Init() int {
 			}
 			logf("%s", api.ReadyLine)
 			ready = nil
+		case <-time.After(10 * time.Minute):
+			tidy()
 		}
 	}
 }

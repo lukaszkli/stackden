@@ -147,17 +147,24 @@ func dotenv(dir, name string) string {
 	return value
 }
 
-var topLevelName = regexp.MustCompile(`(?m)^name:`)
+var topLevelName = regexp.MustCompile(`(?m)^name:[ \t]*["']?([^"'\s#]*)`)
 
-// NamesProject reports whether the project fixes its Compose project name itself,
-// in the compose file or in .env.
-func NamesProject(dir string) bool {
-	if f := ComposeFile(dir); f != "" {
-		if raw, err := os.ReadFile(f); err == nil && topLevelName.Match(raw) {
-			return true
+// DefaultProject is the project name `docker compose` in dir uses, or "" without a
+// compose file. Compose names volumes, and so databases, after it.
+func DefaultProject(dir string) string {
+	if name := dotenv(dir, "COMPOSE_PROJECT_NAME"); name != "" {
+		return name
+	}
+	f := ComposeFile(dir)
+	if f == "" {
+		return ""
+	}
+	if raw, err := os.ReadFile(f); err == nil {
+		if m := topLevelName.FindSubmatch(raw); m != nil {
+			return string(m[1])
 		}
 	}
-	return dotenv(dir, "COMPOSE_PROJECT_NAME") != ""
+	return ProjectName(filepath.Dir(f))
 }
 
 var notProjectChar = regexp.MustCompile(`[^a-z0-9_-]`)

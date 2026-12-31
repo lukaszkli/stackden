@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/signal"
 	"strings"
 	"time"
 
@@ -86,6 +85,7 @@ func (a *app) stop(args []string) error {
 		if d.State != "running" && d.State != "restarting" {
 			continue
 		}
+		a.warnJobs(d)
 		if err := a.m.Stop(a.ctx, d); err != nil {
 			return err
 		}
@@ -162,6 +162,8 @@ func (a *app) removeOne(name, dir string, purge bool) error {
 		return err
 	}
 	if d, ok := den.ByName(dens, name); ok {
+		a.remember(name, d.Spec)
+		a.warnJobs(d)
 		if err := a.m.Remove(a.ctx, d); err != nil {
 			return err
 		}
@@ -272,10 +274,11 @@ func (a *app) upgrade(args []string) error {
 // running with the same containers.
 func (a *app) recreate(d den.Den, spec den.Spec, cfg config.Config) error {
 	// Ctrl-C must not leave the project without its den.
-	ctx, stop := signal.NotifyContext(a.ctx, os.Interrupt)
-	defer stop()
+	defer a.holdInterrupt()()
+	ctx := a.ctx
 	var had []string
 	if d.State == "running" {
+		a.warnJobs(d)
 		had = a.runningContainers(d)
 	}
 	if err := a.m.Recreate(ctx, d, spec); err != nil {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/lukaszkli/stackden/internal/api"
 	"github.com/lukaszkli/stackden/internal/den"
@@ -54,23 +55,67 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestPickName(t *testing.T) {
+func TestNames(t *testing.T) {
 	main, linked := worktree(t)
 	repo, _ := gitinfo.Find(linked)
 	mainRepo, _ := gitinfo.Find(main)
-	if got := pickName(nil, nil, main, mainRepo); got != "shop" {
+	if got := freeName(nil, nil, main, mainRepo); got != "shop" {
 		t.Errorf("main checkout: %q", got)
 	}
-	if got := pickName(nil, nil, linked, repo); got != "shop-login" {
+	if got := freeName(nil, nil, linked, repo); got != "shop-login" {
 		t.Errorf("worktree: %q", got)
 	}
 	dens := []den.Den{{Name: "shop"}}
-	if got := pickName(dens, nil, "/elsewhere/shop", gitinfo.Repo{}); got == "shop" || !strings.HasPrefix(got, "shop-") {
+	if got := freeName(dens, nil, "/elsewhere/shop", gitinfo.Repo{}); got == "shop" || !strings.HasPrefix(got, "shop-") {
 		t.Errorf("taken name: %q", got)
 	}
-	left := []den.Leftover{{Name: "custom", Dir: "/x/shop"}}
-	if got := pickName(nil, left, "/x/shop", gitinfo.Repo{}); got != "custom" {
-		t.Errorf("kept data must be found again, got %q", got)
+}
+
+func TestOwnData(t *testing.T) {
+	now := time.Now()
+	left := []den.Leftover{{Name: "a-mistake", Dir: "/x/shop", Used: now.Add(-time.Hour)}, {Name: "custom", Dir: "/x/shop", Used: now}, {Name: "blog", Dir: "/x/blog"}}
+	if own, found, err := ownData(left, "/x/shop"); err != nil || !found || own.Name != "custom" {
+		t.Errorf("not the data used last: %+v, %v", own, err)
+	}
+	if _, found, err := ownData(left, "/x/other"); err != nil || found {
+		t.Error("found data of another directory")
+	}
+	left[0].Used = now
+	if _, _, err := ownData(left, "/x/shop"); err == nil || !strings.Contains(err.Error(), "a-mistake, custom") {
+		t.Errorf("it is not known which one was used last: %v", err)
+	}
+}
+
+func TestMovedHere(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	old, now := filepath.Join(root, "shop"), filepath.Join(root, "store")
+	put(t, filepath.Join(old, "compose.yaml"), "services: {}")
+	d := den.Den{Name: "shop", State: "running", Spec: den.Spec{Dir: old}}
+	(&app{}).remember(d.Name, d.Spec)
+	if got := strays([]den.Den{d}, nil); len(got) != 0 {
+		t.Errorf("nothing has moved yet: %v", got)
+	}
+	if err := os.Rename(old, now); err != nil {
+		t.Fatal(err)
+	}
+	gone := strays([]den.Den{d}, nil)
+	if l, ok := movedHere(gone, now); !ok || l.Name != "shop" {
+		t.Errorf("a renamed directory was not recognised: %v", gone)
+	}
+	if msg := objection([]den.Den{d}, gone, guard.Hit{Dir: now, Cwd: now, Args: []string{"docker", "compose", "up"}, Name: "docker compose"}); !strings.Contains(msg, "was moved") {
+		t.Errorf("guard in a moved project: %q", msg)
+	}
+	// File systems use the inode of a deleted directory again.
+	if err := os.RemoveAll(now); err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		other := t.TempDir()
+		if _, ok := movedHere(gone, other); ok {
+			t.Fatal("a new directory was taken for the old one")
+		}
+		os.RemoveAll(other)
 	}
 }
 
@@ -141,16 +186,28 @@ func TestObjection(t *testing.T) {
 	main, linked := worktree(t)
 	dens := []den.Den{{Name: "shop", State: "running", Spec: den.Spec{Dir: main}}}
 	up := []string{"docker", "compose", "up", "-d"}
-	if msg := objection(dens, guard.Hit{Dir: main, Args: up}); !strings.Contains(msg, `"stackden exec docker compose" in place of "docker compose"`) || strings.Contains(msg, "-e NAME") {
+	if msg := objection(dens, nil, guard.Hit{Dir: main, Cwd: main, Args: up, Name: "docker compose"}); !strings.Contains(msg, `"stackden exec docker compose" in place of "docker compose"`) || strings.Contains(msg, "-e NAME") || strings.Contains(msg, "outside") || strings.Contains(msg, "sudo") {
 		t.Errorf("project with a den: %q", msg)
 	}
-	if msg := objection(dens, guard.Hit{Dir: main, Args: []string{"docker-compose", "up"}, Env: true}); !strings.Contains(msg, `of "docker-compose"`) || !strings.Contains(msg, "-e NAME=VALUE") {
+	if msg := objection(dens, nil, guard.Hit{Dir: main, Cwd: main, Args: []string{"docker-compose", "up"}, Name: "docker-compose", Env: true, Sudo: true}); !strings.Contains(msg, `without sudo and with "stackden exec docker compose" in place of "docker-compose"`) || !strings.Contains(msg, "-e NAME=VALUE") {
 		t.Errorf("old command with a variable: %q", msg)
 	}
-	if msg := objection(dens, guard.Hit{Dir: linked, Args: up}); !strings.Contains(msg, "no den yet") {
+	if msg := objection(dens, nil, guard.Hit{Dir: linked, Cwd: linked, Args: up}); !strings.Contains(msg, "no den yet") || strings.Contains(msg, "outside") {
 		t.Errorf("worktree without a den: %q", msg)
 	}
-	if msg := objection(dens, guard.Hit{Dir: t.TempDir(), Args: up}); msg != "" {
+	for _, cwd := range []string{"", filepath.Dir(main), linked} {
+		if msg := objection(dens, nil, guard.Hit{Dir: main, Cwd: cwd, Args: up}); !strings.Contains(msg, ": cd "+main+"\n") {
+			t.Errorf("from %q: %q", cwd, msg)
+		}
+	}
+	// The compose file, and so the den, is in a folder of the repository.
+	put(t, filepath.Join(main, "api", "compose.yaml"), "services: {}")
+	put(t, filepath.Join(linked, "api", "compose.yaml"), "services: {}")
+	api := []den.Den{{Name: "api", State: "running", Spec: den.Spec{Dir: filepath.Join(main, "api")}}}
+	if msg := objection(api, nil, guard.Hit{Dir: filepath.Join(linked, "api"), Cwd: filepath.Join(linked, "api"), Args: up}); !strings.Contains(msg, "no den yet") {
+		t.Errorf("subfolder of a worktree: %q", msg)
+	}
+	if msg := objection(dens, nil, guard.Hit{Dir: t.TempDir(), Args: up}); msg != "" {
 		t.Errorf("a project without stackden must be left alone: %q", msg)
 	}
 }
@@ -195,21 +252,21 @@ func TestHints(t *testing.T) {
 }
 
 func TestCheckMoved(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	here := t.TempDir()
 	gone := filepath.Join(here, "old", "shop")
 	for _, c := range []struct {
 		name string
 		dens []den.Den
 		left []den.Leftover
-		pick string
 		stop bool
 	}{
-		{"den of a directory that is gone", []den.Den{{Name: "shop", Spec: den.Spec{Dir: gone}}}, nil, "shop-1234", true},
-		{"its kept data", nil, []den.Leftover{{Name: "shop", Dir: gone}}, "shop-1234", true},
-		{"another project that exists", []den.Den{{Name: "shop", Spec: den.Spec{Dir: here}}}, nil, "shop-1234", false},
-		{"another name", []den.Den{{Name: "blog", Spec: den.Spec{Dir: gone}}}, nil, "shop", false},
+		{"den of a directory that is gone", []den.Den{{Name: "shop", Spec: den.Spec{Dir: gone}}}, nil, true},
+		{"its kept data", nil, []den.Leftover{{Name: "shop", Dir: gone}}, true},
+		{"another project that exists", []den.Den{{Name: "shop", Spec: den.Spec{Dir: here}}}, nil, false},
+		{"another name", []den.Den{{Name: "blog", Spec: den.Spec{Dir: gone}}}, nil, false},
 	} {
-		err := checkMoved(c.dens, c.left, c.pick, "shop")
+		err := checkMoved(strays(c.dens, c.left), "shop-1234", "shop")
 		var p problem
 		if c.stop != (errors.As(err, &p) && strings.Contains(p.try, "--name shop --adopt")) {
 			t.Errorf("%s: %v", c.name, err)
@@ -217,17 +274,30 @@ func TestCheckMoved(t *testing.T) {
 	}
 }
 
-func TestProjectFor(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "shop")
-	put(t, filepath.Join(dir, "compose.yaml"), "services: {}")
-	for want, set := range map[string]string{"": "", "shop": "", "old-shop": "old-shop"} {
-		if got := projectFor(dir, want); got != set {
-			t.Errorf("projectFor(%q) = %q, want %q", want, got, set)
+func TestChooseProject(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		have       api.Stacks
+		usual, now string
+		several    bool
+		want       string
+		unclear    bool
+	}{
+		{"copy for a worktree", api.Stacks{Projects: []string{"shop"}}, "shop", "login", false, "shop", false},
+		{"same name in both places", api.Stacks{Projects: []string{"shop"}}, "shop", "shop", false, "", false},
+		{"compose file in a folder", api.Stacks{Projects: []string{"docker"}}, "shop", "docker", false, "", false},
+		{"compose file that only the up command knows", api.Stacks{Projects: []string{"docker"}}, "shop", "login", true, "docker", false},
+		{".env of the new place has another name", api.Stacks{Projects: []string{"shop"}}, "shop", "mine", false, "shop", false},
+		{"stack is down", api.Stacks{Volumes: []string{"shop_db"}}, "shop", "login", false, "shop", false},
+		{"stack is down, something else is not", api.Stacks{Projects: []string{"tools"}, Volumes: []string{"shop_db"}}, "shop", "login", false, "shop", false},
+		{"nothing there", api.Stacks{}, "shop", "login", false, "", false},
+		{"a second stack started by hand", api.Stacks{Projects: []string{"tools", "shop"}}, "shop", "login", false, "shop", false},
+		{"two stacks named after folders", api.Stacks{Projects: []string{"front", "back"}}, "shop", "login", true, "", false},
+		{"two stacks, one named after the project", api.Stacks{Projects: []string{"shop", "back"}}, "shop", "login", true, "", true},
+	} {
+		if got, unclear := chooseProject(c.have, c.usual, c.now, c.several); got != c.want || unclear != c.unclear {
+			t.Errorf("%s: %q, %v", c.name, got, unclear)
 		}
-	}
-	put(t, filepath.Join(dir, "compose.yaml"), "name: fixed\nservices: {}")
-	if got := projectFor(dir, "old-shop"); got != "" {
-		t.Errorf("the compose file names the project, but %q would override it", got)
 	}
 }
 

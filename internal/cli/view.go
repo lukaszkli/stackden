@@ -76,7 +76,7 @@ func (a *app) view(name string) (view, error) {
 	for _, d := range st.Dens {
 		if d.Name == name {
 			d.Missing = missing(d.Dir)
-			return view{Den: d, Active: st.Active == name, Dashboard: url, owner: st.Active, away: !isHere(d.Dir)}, nil
+			return view{Den: d, Active: st.Active == name, Dashboard: url, owner: st.Active, away: !a.isHere(name)}, nil
 		}
 	}
 	return view{}, fmt.Errorf("den %q disappeared", name)
@@ -370,7 +370,15 @@ func (a *app) list(args []string) error {
 		}
 	}
 	for _, l := range left {
-		fmt.Printf("\nKept data of removed den %q (%s). `stackden up` there uses it again; `stackden rm --purge %s` deletes it.\n", l.Name, l.Dir, l.Name)
+		again := "stackden up"
+		if missing(l.Dir) {
+			again = fmt.Sprintf("stackden up --name %s --adopt` in its new place", l.Name)
+		} else if own, _, _ := ownData(left, l.Dir); own.Name != l.Name {
+			again = fmt.Sprintf("stackden up --name %s` there", l.Name)
+		} else {
+			again += "` there"
+		}
+		fmt.Printf("\nKept data of removed den %q (%s). `%s uses it again; `stackden rm --purge %s` deletes it.\n", l.Name, l.Dir, again, l.Name)
 	}
 	return nil
 }
@@ -411,7 +419,14 @@ func bytesText(n uint64) string {
 	return fmt.Sprintf("%d MB", n>>20)
 }
 
-// settle waits until no service is still running its first health checks.
+// young reports whether a container started so recently that it may be about to
+// crash. Without a health check, it counts as running until it does.
+func young(s api.Service) bool {
+	return s.State == "running" && s.Health == "" && (strings.HasPrefix(s.Status, "Up Less than") || s.Status == "Up 1 second")
+}
+
+// settle waits until no service is still running its first health checks or has
+// only just started.
 func (a *app) settle(name string, limit time.Duration) (view, error) {
 	deadline := time.Now().Add(limit)
 	for {
@@ -421,7 +436,7 @@ func (a *app) settle(name string, limit time.Duration) (view, error) {
 		}
 		waiting := v.State == "starting"
 		for _, s := range v.Services {
-			waiting = waiting || s.Health == "starting" || s.State == "created"
+			waiting = waiting || s.Health == "starting" || s.State == "created" || young(s)
 		}
 		if !waiting {
 			return v, nil

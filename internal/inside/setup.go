@@ -2,13 +2,17 @@ package inside
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/lukaszkli/stackden/internal/api"
 )
 
 // The marker sits in the container's own layer on purpose: tools installed by
@@ -58,6 +62,36 @@ func Copy(src, dst string) error {
 		return err
 	}
 	return os.Remove(marker)
+}
+
+// Stacks lists the Compose projects and volumes in the data of a Docker daemon that
+// may not be running.
+func Stacks(root string) (api.Stacks, error) {
+	var out api.Stacks
+	files, _ := filepath.Glob(filepath.Join(root, "containers", "*", "config.v2.json"))
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // the daemon runs and has just removed it
+		}
+		var cfg struct {
+			Config struct{ Labels map[string]string }
+		}
+		if err == nil {
+			err = json.Unmarshal(raw, &cfg)
+		}
+		if err != nil {
+			return out, fmt.Errorf("%s: %w", f, err)
+		}
+		if p := cfg.Config.Labels["com.docker.compose.project"]; p != "" && !slices.Contains(out.Projects, p) {
+			out.Projects = append(out.Projects, p)
+		}
+	}
+	volumes, _ := filepath.Glob(filepath.Join(root, "volumes", "*", "_data"))
+	for _, v := range volumes {
+		out.Volumes = append(out.Volumes, filepath.Base(filepath.Dir(v)))
+	}
+	return out, nil
 }
 
 // checkSpace refuses a copy that would fill the disk, which all other containers

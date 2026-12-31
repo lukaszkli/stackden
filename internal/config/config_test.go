@@ -109,8 +109,10 @@ func TestRemember(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, n := range []string{"a", "b", "c", "d"} {
 		wg.Go(func() {
-			if err := Remember(n, Kept{Dir: "/x/" + n, Memory: "2g"}); err != nil {
-				t.Error(err)
+			for _, change := range []func(*Kept){func(k *Kept) { k.Dir = "/x/" + n }, func(k *Kept) { k.Memory = "2g" }} {
+				if err := Remember(n, change); err != nil {
+					t.Error(err)
+				}
 			}
 		})
 	}
@@ -132,7 +134,7 @@ func TestComposeFile(t *testing.T) {
 	for _, env := range []string{"COMPOSE_FILE=docker-compose.dev.yml", "A=1\nexport COMPOSE_FILE=\"docker-compose.dev.yml:b.yml\" # dev",
 		"COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE=docker-compose.dev.yml;b.yml"} {
 		write(t, dir, ".env", env)
-		if got := ComposeFile(dir); filepath.Base(got) != "docker-compose.dev.yml" || !NamesProject(dir) {
+		if got := ComposeFile(dir); filepath.Base(got) != "docker-compose.dev.yml" || DefaultProject(dir) != "shop" {
 			t.Errorf("%q: found %q", env, got)
 		}
 	}
@@ -144,13 +146,25 @@ func TestProjectName(t *testing.T) {
 			t.Errorf("ProjectName(%q) = %q, want %q", in, got, want)
 		}
 	}
-	dir := t.TempDir()
-	write(t, dir, "compose.yaml", "services:\n  a:\n    name: x\n")
-	if NamesProject(dir) {
-		t.Error("only a top-level name counts")
-	}
-	write(t, dir, ".env", "A=1\nCOMPOSE_PROJECT_NAME=other\n")
-	if !NamesProject(dir) {
-		t.Error(".env names the project")
+}
+
+func TestDefaultProject(t *testing.T) {
+	for want, files := range map[string]map[string]string{
+		"":       {"README": "no compose file"},
+		"shop":   {"compose.yaml": "services:\n  a:\n    name: x\n"},
+		"fixed":  {"compose.yaml": "name: \"fixed\" # for all\nservices: {}\n"},
+		"env":    {"compose.yaml": "name: fixed\n", ".env": "A=1\nCOMPOSE_PROJECT_NAME=env\n"},
+		"docker": {"docker/compose.yaml": "services: {}\n", ".env": "COMPOSE_FILE=docker/compose.yaml\n"},
+	} {
+		dir := filepath.Join(t.TempDir(), "Shop")
+		for name, text := range files {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			write(t, dir, name, text)
+		}
+		if got := DefaultProject(dir); got != want {
+			t.Errorf("%v: %q, want %q", files, got, want)
+		}
 	}
 }

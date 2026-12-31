@@ -5,7 +5,8 @@ package api
 import (
 	"fmt"
 	"slices"
-	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // Labels and names. Every Docker object stackden creates carries LabelDen or
@@ -13,7 +14,6 @@ import (
 const (
 	LabelDen     = "stackden.den"
 	LabelDir     = "stackden.dir"
-	LabelProject = "stackden.project" // on volumes: the Compose project the data was made with
 	LabelSpec    = "stackden.spec"
 	LabelVersion = "stackden.version"
 	LabelRole    = "stackden.role"
@@ -64,7 +64,7 @@ type Process struct {
 type Job struct {
 	Name     string `json:"name"`
 	Command  string `json:"command"`
-	State    string `json:"state"` // running, done, failed, lost
+	State    string `json:"state"` // running, done, failed, stopped, lost
 	ExitCode *int   `json:"exit_code,omitempty"`
 	Started  string `json:"started"`
 	Ended    string `json:"ended,omitempty"`
@@ -91,13 +91,24 @@ func (i Inside) Clone() Inside {
 }
 
 // DirID identifies a directory itself rather than its path. A running den keeps
-// the directory it was started with, also when another one takes its place.
+// the directory it was started with, also when another one takes its place, and a
+// directory that is moved keeps its id. Inode numbers are used again, so the time
+// of birth is part of it where the file system knows one.
 func DirID(dir string) string {
-	var st syscall.Stat_t
-	if syscall.Stat(dir, &st) != nil {
+	var st unix.Statx_t
+	if unix.Statx(unix.AT_FDCWD, dir, 0, unix.STATX_INO|unix.STATX_BTIME, &st) != nil {
 		return ""
 	}
-	return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	if st.Mask&unix.STATX_BTIME == 0 {
+		return fmt.Sprintf("%d:%d:%d", st.Dev_major, st.Dev_minor, st.Ino)
+	}
+	return fmt.Sprintf("%d@%d.%09d", st.Ino, st.Btime.Sec, st.Btime.Nsec)
+}
+
+// Stacks is what the data of a den says about the Compose stacks in it.
+type Stacks struct {
+	Projects []string `json:"projects"` // of its containers
+	Volumes  []string `json:"volumes"`
 }
 
 // Den is one den as shown to people and agents.

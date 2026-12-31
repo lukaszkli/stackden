@@ -44,5 +44,6 @@ you mean, for example `Bash(stackden exec docker compose ps)` and `Bash(stackden
 - `status`, `ls`, `up` and `job ls` accept `--json`.
 - Without a terminal, `up` prints command output only when something fails.
 - Exit codes: 0 success, 2 wrong usage, 3 no den for this directory, 4 den not running, 1 anything else. `exec` and
-  `job wait` return the code of the command they ran.
+  `job wait` return the code of the command they ran. `job wait` adds 124 when the time is up and 125 when there is no such
+  job or the den stopped before the job was done.
 - Errors go to stderr with a line `try: ...` that names the next step.

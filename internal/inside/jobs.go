@@ -1,6 +1,7 @@
 package inside
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,10 @@ type jobFile struct {
 	Ended   time.Time `json:"ended,omitzero"`
 	Exit    *int      `json:"exit,omitempty"`
 }
+
+// JobUnknown is the exit code of `job wait` for a job without an exit code: there
+// is no such job, or it was cut off.
+const JobUnknown = 125
 
 var jobNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,60}$`)
 
@@ -72,11 +77,20 @@ func (j jobFile) running() bool {
 	return j.Exit == nil && j.Boot == bootID() && (j.PID == 0 || syscall.Kill(j.PID, 0) != syscall.ESRCH)
 }
 
+// stopped reports whether StopJob ended the job. That is noted in a file of its own,
+// because job.json is written by the job's supervisor.
+func (j jobFile) stopped() bool {
+	_, err := os.Stat(jobPath(j.Name, "stopped"))
+	return err == nil
+}
+
 func (j jobFile) public() api.Job {
 	out := api.Job{Name: j.Name, Command: shellJoin(j.Args), ExitCode: j.Exit, Started: j.Started.UTC().Format(time.RFC3339)}
 	switch {
 	case j.Exit != nil && *j.Exit == 0:
 		out.State = "done"
+	case j.Exit != nil && j.stopped():
+		out.State = "stopped"
 	case j.Exit != nil:
 		out.State = "failed"
 	case j.running():
@@ -118,6 +132,7 @@ func StartJob(name string, args []string) error {
 	if err := os.MkdirAll(filepath.Join(jobsDir, name), 0o755); err != nil {
 		return err
 	}
+	_ = os.Remove(jobPath(name, "stopped"))
 	if err := os.WriteFile(jobPath(name, "log"), nil, 0o644); err != nil {
 		return err
 	}
@@ -180,13 +195,13 @@ func exitCode(err error) int {
 
 // WaitJob blocks until the job ends and returns its exit code. A limit of zero
 // means no limit.
-func WaitJob(name string, limit time.Duration) (int, error) {
+func WaitJob(ctx context.Context, name string, limit time.Duration) (int, error) {
 	start := time.Now()
 	gone := 0
 	for {
 		j, err := readJob(name)
 		if err != nil {
-			return 1, err
+			return JobUnknown, err
 		}
 		if j.Exit != nil {
 			return *j.Exit, nil
@@ -195,12 +210,24 @@ func WaitJob(name string, limit time.Duration) (int, error) {
 			gone = 0
 		} else if gone++; gone > 3 {
 			// Not at once: the exit code is written a moment after the process ends.
-			return 1, fmt.Errorf("job %q was cut off when the den stopped; its log is kept", name)
+			return JobUnknown, fmt.Errorf("job %q was cut off when the den stopped; its log is kept", name)
 		}
 		if limit > 0 && time.Since(start) > limit {
 			return 124, fmt.Errorf("job %q is still running after %s", name, limit)
 		}
-		time.Sleep(300 * time.Millisecond)
+		if err := pause(ctx); err != nil {
+			return 128 + int(syscall.SIGTERM), err
+		}
+	}
+}
+
+// pause waits a moment before the next look at a job.
+func pause(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return errors.New("interrupted")
+	case <-time.After(300 * time.Millisecond):
+		return nil
 	}
 }
 
@@ -208,20 +235,30 @@ func WaitJob(name string, limit time.Duration) (int, error) {
 // process has ended, such as a server it put in the background.
 func StopJob(name string) error {
 	j, err := readJob(name)
+	// The process id is written a moment after the job was started.
+	for end := time.Now().Add(3 * time.Second); err == nil && j.PID == 0 && j.running() && time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+		j, err = readJob(name)
+	}
 	if err != nil {
 		return err
 	}
 	if j.Boot != bootID() || j.PID <= 1 || !groupAlive(j.PID) {
 		return fmt.Errorf("job %q is not running", name)
 	}
-	return endGroup(j.PID, 10*time.Second)
+	if j.Exit == nil {
+		if err := os.WriteFile(jobPath(name, "stopped"), nil, 0o644); err != nil {
+			return err
+		}
+	}
+	return endGroup(j.PID, syscall.SIGTERM, 10*time.Second)
 }
 
 func groupAlive(pid int) bool { return syscall.Kill(-pid, 0) != syscall.ESRCH }
 
 // endGroup asks a process group to end and forces it after a while.
-func endGroup(pid int, patience time.Duration) error {
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
+func endGroup(pid int, ask syscall.Signal, patience time.Duration) error {
+	_ = syscall.Kill(-pid, ask)
 	for end := time.Now().Add(patience); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		if !groupAlive(pid) {
 			return nil
@@ -235,7 +272,7 @@ func endGroup(pid int, patience time.Duration) error {
 
 // PrintJobLog writes the last lines of the log and optionally follows it until
 // the job ends.
-func PrintJobLog(w io.Writer, name string, tail int, follow bool) error {
+func PrintJobLog(ctx context.Context, w io.Writer, name string, tail int, follow bool) error {
 	if _, err := readJob(name); err != nil {
 		return err
 	}
@@ -261,7 +298,9 @@ func PrintJobLog(w io.Writer, name string, tail int, follow bool) error {
 			_, err = io.Copy(w, f)
 			return err
 		}
-		time.Sleep(300 * time.Millisecond)
+		if err := pause(ctx); err != nil {
+			return err
+		}
 	}
 }
 
@@ -321,9 +360,19 @@ func Run(id string, args []string) error {
 	return syscall.Exec(path, args, os.Environ())
 }
 
-// Kill ends a command started by Run.
-func Kill(id string) error {
-	raw, err := os.ReadFile(filepath.Join(runDir, "exec", filepath.Base(id)))
+// Kill ends a command started by Run with the signal its caller got. That can be so
+// early that the command has not started yet.
+func Kill(id, sig string) error {
+	ask, ok := map[string]syscall.Signal{"INT": syscall.SIGINT, "TERM": syscall.SIGTERM, "HUP": syscall.SIGHUP}[sig]
+	if !ok {
+		return fmt.Errorf("unknown signal %q", sig)
+	}
+	path := filepath.Join(runDir, "exec", filepath.Base(id))
+	raw, err := os.ReadFile(path)
+	for end := time.Now().Add(3 * time.Second); (err != nil || len(raw) == 0) && time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+		raw, err = os.ReadFile(path)
+	}
 	if err != nil {
 		return err
 	}
@@ -331,5 +380,16 @@ func Kill(id string) error {
 	if err != nil || pid <= 1 {
 		return errors.New("bad pid")
 	}
-	return endGroup(pid, 5*time.Second)
+	return endGroup(pid, ask, 5*time.Second)
+}
+
+// tidy deletes what Run wrote for commands that have ended.
+func tidy() {
+	files, _ := filepath.Glob(runDir + "/exec/*")
+	for _, f := range files {
+		raw, _ := os.ReadFile(f)
+		if pid, err := strconv.Atoi(string(raw)); err == nil && !groupAlive(pid) {
+			_ = os.Remove(f)
+		}
+	}
 }

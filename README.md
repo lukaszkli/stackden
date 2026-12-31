@@ -133,13 +133,15 @@ stackden up --from shop --pause-source
 ```
 stackden exec docker compose logs web         # any command, in the directory you are in
 stackden exec 'npm run migrate && npm test'
+stackden exec docker compose up -d --build    # after changing code that is built into an image
 stackden status                               # what runs, on which URLs, what is broken
 stackden stop                                 # free the memory, keep everything
 stackden rm                                   # remove the den, keep its databases
 ```
 
 You keep editing files and using git as always. The project has the same path inside, so error messages and stack traces
-point at real files. After a crash or a reboot, `stackden up` brings everything back. `stackden help` lists all commands.
+point at real files. After a crash or a reboot, `stackden up` brings everything back. If you rename or move the project, it
+takes the den along. `stackden help` lists all commands.
 
 ## What it costs
 

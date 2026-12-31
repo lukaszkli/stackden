@@ -2,6 +2,7 @@ package den
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -165,7 +166,7 @@ func (m *Manager) ensureVolumes(ctx context.Context, name string, s Spec, adopt 
 		vol, err := m.Engine.Volume(ctx, v.name)
 		if errors.Is(err, engine.ErrNotFound) {
 			err = m.Engine.CreateVolume(ctx, v.name, map[string]string{
-				api.LabelDen: name, api.LabelDir: s.Dir, api.LabelKind: v.kind, api.LabelProject: s.ComposeProject()})
+				api.LabelDen: name, api.LabelDir: s.Dir, api.LabelKind: v.kind})
 			if err != nil {
 				return false, err
 			}
@@ -216,13 +217,7 @@ func (m *Manager) run(ctx context.Context, name string, s Spec) error {
 	if err != nil {
 		return err
 	}
-	// Creating takes a moment only. It is not interrupted, because the container it
-	// leaves would hold the name and nobody would know its id.
-	cmd := m.command(context.WithoutCancel(ctx), args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = append(cmd.Env, api.EnvToken+"="+s.Token)
-	cmd.Stdin = strings.NewReader(labels)
-	id, err := output(cmd)
+	id, err := m.create(ctx, args, labels, api.EnvToken+"="+s.Token)
 	if err != nil {
 		if strings.Contains(err.Error(), "is already in use by container") {
 			err = errors.New("another process has just created it; try again")
@@ -234,6 +229,51 @@ func (m *Manager) run(ctx context.Context, name string, s Spec) error {
 		return fmt.Errorf("cannot start den %q: %w", name, err)
 	}
 	return m.WaitReady(ctx, name)
+}
+
+// create makes a container and returns its id. That takes a moment only. It is not
+// interrupted, because the container it leaves would hold the name and nobody would
+// know its id.
+func (m *Manager) create(ctx context.Context, args []string, stdin string, env ...string) (id string, err error) {
+	cmd := m.command(context.WithoutCancel(ctx), args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(cmd.Env, env...)
+	cmd.Stdin = strings.NewReader(stdin)
+	return output(cmd)
+}
+
+// helper runs this image for a short task and returns what it printed. ready is
+// called when the container exists but does not run yet.
+func (m *Manager) helper(ctx context.Context, args []string, ready func() error) (string, error) {
+	id, err := m.create(ctx, append([]string{"create", "--rm", "--pull=never", "--network", "none"}, args...), "")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = m.Engine.Remove(context.WithoutCancel(ctx), id) }()
+	if err := ready(); err != nil {
+		return "", err
+	}
+	out, err := m.docker(ctx, false, "start", "--attach", id)
+	if ctx.Err() != nil {
+		err = errors.New("interrupted")
+	}
+	return out, err
+}
+
+// Stacks reads which Compose stacks a den has, whether it runs, is stopped or is
+// removed.
+func (m *Manager) Stacks(ctx context.Context, name string) (s api.Stacks, err error) {
+	if err := m.EnsureImage(ctx); err != nil {
+		return s, err
+	}
+	out, err := m.helper(ctx, []string{"--volume", DataVolume(name) + ":/src:ro", m.Image(), "_stacks"}, func() error { return nil })
+	if err == nil {
+		err = json.Unmarshal([]byte(out), &s)
+	}
+	if err != nil {
+		err = fmt.Errorf("cannot read the data of den %q: %w", name, err)
+	}
+	return s, err
 }
 
 // WaitReady waits until the den's Docker daemon answers.
@@ -339,7 +379,8 @@ func (m *Manager) Purge(ctx context.Context, name string) error {
 	if err := m.removeHelpers(ctx, name); err != nil {
 		return err
 	}
-	for _, v := range []string{DataVolume(name), HomeVolume(name)} {
+	// The data goes last. As long as it is there, an interrupted purge can be repeated.
+	for _, v := range []string{HomeVolume(name), DataVolume(name)} {
 		vol, err := m.Engine.Volume(ctx, v)
 		if errors.Is(err, engine.ErrNotFound) {
 			continue
@@ -401,10 +442,19 @@ func (m *Manager) Recreate(ctx context.Context, d Den, s Spec) error {
 
 func (m *Manager) notCopying(ctx context.Context, name string) error {
 	cs, err := m.Engine.Containers(ctx, api.LabelCopying+"="+name)
-	if err == nil && len(cs) > 0 {
-		err = fmt.Errorf("the data of den %q is being copied; try again when the copy is done", name)
+	if err != nil {
+		return err
 	}
-	return err
+	for _, c := range cs {
+		// A copy that was killed can leave a container that never started.
+		if c.State != "created" || time.Since(time.Unix(c.Created, 0)) < time.Minute {
+			return fmt.Errorf("the data of den %q is being copied; try again when the copy is done", name)
+		}
+		if err := m.Engine.Remove(ctx, c.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CopyData fills the data volume of a new den with a copy of a stopped den's data.
@@ -412,10 +462,15 @@ func (m *Manager) CopyData(ctx context.Context, src Den, name string, s Spec) er
 	if err := CheckName(name); err != nil {
 		return err
 	}
-	if st, _, err := m.Engine.State(ctx, src.ID); err != nil {
+	stopped := func() error {
+		st, _, err := m.Engine.State(ctx, src.ID)
+		if err == nil && st.Running {
+			err = fmt.Errorf("den %q is running", src.Name)
+		}
 		return err
-	} else if st.Running {
-		return fmt.Errorf("den %q is running", src.Name)
+	}
+	if err := stopped(); err != nil {
+		return err
 	}
 	if _, err := m.Engine.Volume(ctx, DataVolume(name)); err == nil {
 		return fmt.Errorf("den %q already has data; remove it first with `stackden rm %s --purge`", name, name)
@@ -429,18 +484,13 @@ func (m *Manager) CopyData(ctx context.Context, src Den, name string, s Spec) er
 	m.Log("copying the data of %s to %s", src.Name, name)
 	// Docker's layer metadata lives in trusted.* attributes, which cp can only
 	// see and keep with CAP_SYS_ADMIN.
-	_, err := m.docker(ctx, false, "run", "--rm", "--pull=never", "--network", "none",
-		"--name", copier(name), "--label", api.LabelCopying+"="+src.Name,
-		"--cap-add", "SYS_ADMIN",
-		"--volume", DataVolume(src.Name)+":/src:ro", "--volume", DataVolume(name)+":/dst",
-		m.Image(), "_copy")
+	// The source is looked at again, because it can have been started from the
+	// dashboard. As soon as the copy container exists, it cannot, see notCopying.
+	_, err := m.helper(ctx, []string{"--name", copier(name), "--label", api.LabelCopying + "=" + src.Name, "--cap-add", "SYS_ADMIN",
+		"--volume", DataVolume(src.Name) + ":/src:ro", "--volume", DataVolume(name) + ":/dst", m.Image(), "_copy"}, stopped)
 	if err == nil {
 		return nil
 	}
-	if ctx.Err() != nil {
-		err = errors.New("interrupted")
-	}
-	// The copy goes on in its container when only the client was interrupted.
 	if perr := m.Purge(context.WithoutCancel(ctx), name); perr != nil {
 		err = errors.Join(err, perr)
 	}

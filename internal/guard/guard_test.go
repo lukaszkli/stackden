@@ -6,9 +6,34 @@ import (
 )
 
 func TestFindSeesVariables(t *testing.T) {
-	for command, want := range map[string]bool{"FOO=1 docker compose up": true, "docker compose up": false, "FOO=1 bash -c 'docker compose up'": true, "FOO=1; docker compose up": false} {
+	for command, want := range map[string]bool{
+		"FOO=1 docker compose up": true, "docker compose up": false, "FOO=1 bash -c 'docker compose up'": true, "FOO=1; docker compose up": false,
+		"env FOO=1 docker compose up": true, "sudo FOO=1 docker compose up": true, "env -i docker compose up": false,
+		"export FOO=1; docker compose up": true, "FOO=1; export FOO && bash -c 'docker compose up'": true, "(export FOO=1); docker compose up": false,
+	} {
 		if hits := Find(command, "/x"); len(hits) != 1 || hits[0].Env != want {
 			t.Errorf("%s: %+v", command, hits)
+		}
+	}
+}
+
+func TestFindSeesHowItWasTyped(t *testing.T) {
+	for command, want := range map[string]Hit{
+		"docker compose up":                                 {Dir: "/x", Cwd: "/x", Name: "docker compose"},
+		"sudo -u me /usr/bin/docker compose up":             {Dir: "/x", Cwd: "/x", Name: "/usr/bin/docker compose", Sudo: true},
+		"sudo bash -c 'docker-compose up'":                  {Dir: "/x", Cwd: "/x", Name: "docker-compose", Sudo: true},
+		"docker --log-level debug compose up":               {Dir: "/x", Cwd: "/x", Name: "docker --log-level debug compose"},
+		"docker compose -f shop/compose.yaml up":            {Dir: "/x/shop", Cwd: "/x", Name: "docker compose"},
+		"cd $D && docker compose --project-directory /y up": {Dir: "/y", Cwd: "", Name: "docker compose"},
+	} {
+		hits := Find(command, "/x")
+		if len(hits) != 1 {
+			t.Errorf("%s: %+v", command, hits)
+			continue
+		}
+		h := hits[0]
+		if h.Dir != want.Dir || h.Cwd != want.Cwd || h.Name != want.Name || h.Sudo != want.Sudo {
+			t.Errorf("%s: %+v", command, h)
 		}
 	}
 }
@@ -47,6 +72,12 @@ func TestFind(t *testing.T) {
 		{"DOCKER_HOST=ssh://box docker compose up", ""},
 		{"STACKDEN_GUARD=off docker compose up", ""},
 		{"env STACKDEN_GUARD=off docker compose up", ""},
+		{"env DOCKER_CONTEXT=remote docker compose up", ""},
+		{"export DOCKER_HOST=ssh://box; docker compose ps", ""},
+		{"export STACKDEN_GUARD=off && cd api && docker compose up", ""},
+		{"DOCKER_HOST=ssh://box; export DOCKER_HOST; docker compose ps", ""},
+		{"(export DOCKER_HOST=ssh://box; docker compose ps); docker compose up", cwd + ": docker compose up"},
+		{"DOCKER_HOST=ssh://box docker compose ps; docker compose up", cwd + ": docker compose up"},
 		{"cd \"$DIR\" && docker compose up", ""},
 		{"git commit -m 'run docker compose up first'", ""},
 		{"echo docker compose up", ""},

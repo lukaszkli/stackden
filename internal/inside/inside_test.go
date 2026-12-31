@@ -88,7 +88,7 @@ func TestEndGroup(t *testing.T) {
 	if !groupAlive(cmd.Process.Pid) {
 		t.Fatal("the child should still run")
 	}
-	if err := endGroup(cmd.Process.Pid, 200*time.Millisecond); err != nil {
+	if err := endGroup(cmd.Process.Pid, syscall.SIGTERM, 200*time.Millisecond); err != nil {
 		t.Error(err)
 	}
 	for range 100 {

@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/lukaszkli/stackden/internal/api"
-	"github.com/lukaszkli/stackden/internal/config"
 	"github.com/lukaszkli/stackden/internal/engine"
 	"github.com/lukaszkli/stackden/internal/gitinfo"
 )
@@ -41,15 +40,6 @@ type Spec struct {
 
 	GitName  string `json:"git_name,omitempty"`
 	GitEmail string `json:"git_email,omitempty"`
-}
-
-// ComposeProject is the project name Compose uses for the den's stack, unless the
-// compose file sets one itself. Volumes, and so databases, are named after it.
-func (s Spec) ComposeProject() string {
-	if s.Project != "" {
-		return s.Project
-	}
-	return config.ProjectName(s.Dir)
 }
 
 // Den is one den container on this machine.
@@ -176,9 +166,10 @@ func NewToken() string {
 
 // Leftover is data kept from a den whose container was removed.
 type Leftover struct {
-	Name    string `json:"name"`
-	Dir     string `json:"dir"`
-	Project string `json:"-"` // Compose project the data was made with
+	Name  string    `json:"name"`
+	Dir   string    `json:"dir"`
+	DirID string    `json:"-"` // see api.DirID
+	Used  time.Time `json:"-"`
 }
 
 // Leftovers lists kept data without a den.
@@ -191,7 +182,7 @@ func Leftovers(ctx context.Context, e *engine.Client, dens []Den) ([]Leftover, e
 	for _, v := range vols {
 		name := v.Labels[api.LabelDen]
 		if _, ok := ByName(dens, name); !ok {
-			out = append(out, Leftover{Name: name, Dir: v.Labels[api.LabelDir], Project: v.Labels[api.LabelProject]})
+			out = append(out, Leftover{Name: name, Dir: v.Labels[api.LabelDir]})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

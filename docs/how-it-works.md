@@ -25,8 +25,9 @@ visible, even if the home directory is a git repository itself. The user inside 
 
 Each den has two volumes: `stackden-NAME-data` for its Docker daemon (images, containers, databases) and
 `stackden-NAME-home` for logins, caches and shell history. Removing or upgrading a den replaces only the container. The
-volumes carry the project's path and its Compose project name in labels. stackden refuses to attach them to another
-directory unless you say `--adopt`, and keeps the project name, because Compose names database volumes after it.
+volumes carry the project's path in a label. stackden refuses to attach them to another directory unless you say `--adopt` or
+the directory is the same one under a new path. Compose names database volumes after its project, which usually has the name
+of the directory. When a den's data comes to another directory, stackden looks up the project name in the data and keeps it.
 
 An upgrade sets the old container aside until the new one works, and brings it back if it does not. Commands that change
 the same den wait for each other.

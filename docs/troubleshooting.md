@@ -44,13 +44,25 @@ through stdin: `stackden exec 'cat > /tmp/dump.sql' < ~/dump.sql`.
 
 ## I moved the project
 
-Containers and volumes belong to the old path. In the new place:
+Run `stackden up` in the new place. A directory that was moved or renamed on the same disk is recognised, and its den comes
+along with the databases.
+
+After a move to another disk, or if you cloned the project again and deleted the old copy, say which den it had:
 
 ```
 stackden up --name shop --adopt
 ```
 
-The den moves along with its databases, also if the directory has another name now.
+If you already have a new, empty den in the new place, remove that one first with `stackden rm`. `stackden ls` shows the
+names.
+
+## My code changes do not show up
+
+If the code is mounted into the container, they are there at once. If it is built into an image, build it again:
+
+```
+stackden exec docker compose up -d --build
+```
 
 ## this dashboard belongs to another user of this machine
 

@@ -168,7 +168,12 @@ func (a *app) runDash(port int, image string) (dashboard, error) {
 
 // docker prepares a docker command against the daemon stackden uses.
 func (a *app) docker(args ...string) *exec.Cmd {
-	cmd := exec.Command("docker", args...)
+	return a.dockerFor(context.Background(), args...)
+}
+
+// dockerFor is docker for a command that ends with ctx.
+func (a *app) dockerFor(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = append(os.Environ(), "DOCKER_HOST=unix://"+a.engine.Socket)
 	return cmd
 }

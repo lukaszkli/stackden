@@ -231,8 +231,9 @@ func (a *app) hook(args []string) error {
 		if err != nil {
 			return nil
 		}
+		gone := strays(dens, nil)
 		for _, h := range hits {
-			if msg := objection(dens, h); msg != "" {
+			if msg := objection(dens, gone, h); msg != "" {
 				fmt.Fprintln(os.Stderr, msg)
 				return exitStatus(2) // tells the agent's harness to block the command
 			}
@@ -243,41 +244,54 @@ func (a *app) hook(args []string) error {
 
 // objection explains why a Compose command should not run on the host, or
 // returns "" when it may.
-func objection(dens []den.Den, h guard.Hit) string {
-	name, first := "", ""
+func objection(dens []den.Den, gone []den.Leftover, h guard.Hit) string {
+	name, first, project := "", "", projectDir(h.Dir)
 	if d, ok := den.ForDir(dens, h.Dir); ok {
-		name = d.Name
+		name, project = d.Name, d.Spec.Dir
 		if d.State != "running" {
 			first = "\nThe den is stopped. Start it first: stackden up"
 		}
+	} else if l, ok := movedHere(gone, project); ok {
+		name = l.Name
+		first = "\nThe project was moved, and its den has to move along first: stackden up"
 	} else if d, ok := mainDen(dens, h.Dir); ok {
 		name = d.Name
 		first = "\nThis worktree has no den yet. Create one first: stackden up"
 	} else {
 		return ""
 	}
-	was := "docker compose"
-	if filepath.Base(h.Args[0]) == "docker-compose" {
-		was = "docker-compose"
+	if h.Cwd == "" || projectOf(dens, h.Cwd) != project {
+		first = "\nYou are outside of the project. Go there first, and adapt relative paths such as the one after -f: cd " + quote(project) + first
 	}
-	env := ""
+	how, rest := "", "Leave the rest as it is."
+	if h.Sudo {
+		how = "without sudo and "
+	}
 	if h.Env {
-		env = "\nVariables set in front of the command do not reach the den. Pass them like this: stackden exec -e NAME=VALUE docker compose"
+		rest += "\nVariables set on the command line do not reach the den. Pass them like this: stackden exec -e NAME=VALUE docker compose"
 	}
 	// The command is not repeated here: without its quotes it could do something else.
 	return fmt.Sprintf(`Blocked by stackden: this project's stack runs in a den (%s), not on the host's Docker.
 On the host this command would work on a second, empty copy of the stack.%s
-Run the same command line again with "stackden exec docker compose" in place of "%s". Leave the rest as it is.%s
-If the user really wants it on the host, put STACKDEN_GUARD=off in front of the command.`, name, first, was, env)
+Run the same command line again %swith "stackden exec docker compose" in place of "%s". %s
+If the user really wants it on the host, put STACKDEN_GUARD=off in front of the command.`, name, first, how, h.Name, rest)
 }
 
-// mainDen finds the den of the main checkout a worktree belongs to.
+// projectOf is the project directory that commands typed in dir are about.
+func projectOf(dens []den.Den, dir string) string {
+	if d, ok := den.ForDir(dens, dir); ok {
+		return d.Spec.Dir
+	}
+	return projectDir(dir)
+}
+
+// mainDen finds the den that the main checkout has for the same directory of a
+// worktree.
 func mainDen(dens []den.Den, dir string) (den.Den, bool) {
-	r, ok := gitinfo.Find(dir)
-	if !ok || !r.Worktree {
+	if r, ok := gitinfo.Find(dir); !ok || !r.Worktree {
 		return den.Den{}, false
 	}
-	return den.ForDir(dens, r.MainDir())
+	return den.ForDir(dens, mainCheckout(dir))
 }
 
 // contextFor describes the den of a directory to an agent that starts working
@@ -293,6 +307,9 @@ func (a *app) contextFor(dir string) string {
 	}
 	d, ok := den.ForDir(dens, dir)
 	if !ok {
+		if l, ok := movedHere(strays(dens, nil), projectDir(dir)); ok {
+			return fmt.Sprintf("This project uses stackden: its Docker stack runs in a private Docker daemon called a den. The project was moved here from %s, and its den %q has not moved along yet. Run `stackden up` to take it along with its databases. Do not run docker compose on the host.", l.Dir, l.Name)
+		}
 		if m, ok := mainDen(dens, dir); ok {
 			return fmt.Sprintf("This project uses stackden: its Docker stack runs in a private Docker daemon called a den. This git worktree has no den yet. Create one with `stackden up` (empty databases) or `stackden up --from %s` (a copy of the main checkout's databases). Do not run docker compose on the host.", m.Name)
 		}

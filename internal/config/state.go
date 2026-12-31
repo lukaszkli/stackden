@@ -95,14 +95,22 @@ func Lock(ctx context.Context, name string, waiting func()) (unlock func(), err 
 // Kept is what the next den on the same data needs to know. Volume labels cannot
 // be changed, so they only tell how a den started out.
 type Kept struct {
-	Dir    string `json:"dir"`
-	Memory string `json:"memory,omitempty"`
-	GPU    bool   `json:"gpu,omitempty"`
+	Dir     string    `json:"dir"`
+	DirID   string    `json:"dir_id,omitempty"`  // see api.DirID
+	Project string    `json:"project,omitempty"` // COMPOSE_PROJECT_NAME
+	Memory  string    `json:"memory,omitempty"`
+	GPU     bool      `json:"gpu,omitempty"`
+	Copied  bool      `json:"copied,omitempty"` // a copy of another den whose stack was not up yet
+	Used    time.Time `json:"used,omitzero"`
 }
 
-// Remember stores the current settings of a den.
-func Remember(den string, k Kept) error {
-	return update(densFile, func(m map[string]Kept) { m[den] = k })
+// Remember changes what is known about a den.
+func Remember(den string, change func(*Kept)) error {
+	return update(densFile, func(m map[string]Kept) {
+		k := m[den]
+		change(&k)
+		m[den] = k
+	})
 }
 
 // Forget drops a den whose data is deleted.

@@ -19,6 +19,7 @@ stackden up                                  # create or start the den, bring th
 stackden exec docker compose ps
 stackden exec 'npm run migrate && npm test'  # one quoted string runs in bash
 stackden exec docker compose exec -T db psql -U app < seed.sql
+stackden exec docker compose up -d --build   # after changing code that is built into an image
 ```
 
 `exec` keeps your current directory and returns the command's own exit code. If a command says there is no
@@ -36,9 +37,11 @@ localhost:3000. It takes them away from another den, so ask the user if `status`
 
 ```
 stackden job start test 'npm ci && npm test'
-stackden job wait test -t 300     # exit code of the job, 124 if it is still running
+stackden job wait test -t 300     # exit code of the job, 124 if it is still running, 125 if it was cut off
 stackden job logs test -n 50
 ```
+
+Stopping, removing or upgrading a den cuts off its jobs. Look at `stackden job ls` first; another agent may be waiting.
 
 ## A second checkout
 
@@ -57,8 +60,8 @@ Run `git worktree` commands on the host only: a den sees no other worktrees and 
 - `stackden status` names the broken service and the next command.
 - `stackden logs SERVICE` shows a service's log, `stackden logs` the den's own.
 - `stackden doctor` checks the machine: disk space, Docker, limits.
-- After the project's directory was moved or renamed: `stackden up --name DEN --adopt` in the new place
-  keeps the databases.
+- After the project's directory was moved or renamed, `stackden up` in the new place takes the den along. If it
+  does not find it, `stackden ls` shows the name: `stackden up --name DEN --adopt`.
 
 ## Ask the user first
 

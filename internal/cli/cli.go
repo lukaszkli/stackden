@@ -58,7 +58,7 @@ Setup
   version
 
 Without DEN, commands use the den of the current directory.
-status, ls and job ls accept --json. More help: stackden COMMAND --help
+up, status, ls and job ls accept --json. More help: stackden COMMAND --help
 `
 
 // Exit codes that scripts and agents can rely on.
@@ -155,13 +155,38 @@ func Main(version string, plugin fs.FS, args []string) int {
 		return report(problem{msg: fmt.Sprintf("`stackden %s` works on the host only, and this is the inside of den %q", name, os.Getenv(api.EnvName)),
 			try: "stackden status"})
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGHUP)
+	ctx, cancel := endOn(context.Background(), syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 	a := &app{version: version, plugin: plugin, ctx: ctx}
 	if err := a.connect(); err != nil && !cmd.noDocker {
 		return report(err)
 	}
 	return report(cmd.run(a, rest))
+}
+
+// heed is signal.Notify, except for signals that whoever started stackden has
+// switched off, as nohup does.
+func heed(c chan<- os.Signal, signals ...os.Signal) {
+	for _, s := range signals {
+		if !signal.Ignored(s) {
+			signal.Notify(c, s)
+		}
+	}
+}
+
+// endOn returns a context that ends with one of the signals.
+func endOn(ctx context.Context, signals ...os.Signal) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	c := make(chan os.Signal, 1)
+	heed(c, signals...)
+	go func() {
+		select {
+		case <-c:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() { signal.Stop(c); cancel() }
 }
 
 // internal runs the parts of stackden that live in containers.
@@ -174,6 +199,11 @@ func internal(version, name string, args []string) int {
 		err = dash.Run(version)
 	case name == "_copy":
 		err = inside.Copy("/src", "/dst")
+	case name == "_stacks":
+		var s api.Stacks
+		if s, err = inside.Stacks("/src"); err == nil {
+			err = json.NewEncoder(os.Stdout).Encode(s)
+		}
 	case name == "_setup" && len(args) > 2:
 		err = inside.Setup(args[0], args[1], args[2:])
 	case name == "_state":
@@ -187,10 +217,10 @@ func internal(version, name string, args []string) int {
 			fmt.Fprintf(os.Stderr, "stackden: %v\n", err)
 			return 127
 		}
-	case name == "_kill" && len(args) == 1:
-		err = inside.Kill(args[0])
+	case name == "_kill" && len(args) == 2:
+		err = inside.Kill(args[0], args[1])
 	case name == "_job":
-		err = jobInside(args)
+		err = jobInside(context.Background(), args)
 	case name == "_job-supervise" && len(args) == 1:
 		err = inside.SuperviseJob(args[0])
 	default:
@@ -336,14 +366,20 @@ func (a *app) find(name string) (den.Den, error) {
 	if d, ok := den.ForDir(dens, wd); ok {
 		return d, nil
 	}
-	return den.Den{}, noDen(dens, wd)
+	return den.Den{}, a.noDen(dens, wd)
 }
 
-func noDen(dens []den.Den, dir string) error {
+func (a *app) noDen(dens []den.Den, dir string) error {
 	p := problem{msg: "no den for " + dir, try: "stackden up", code: exitNoDen}
+	if left, err := a.leftovers(dens); err == nil {
+		if l, ok := movedHere(strays(dens, left), projectDir(dir)); ok {
+			p.msg = fmt.Sprintf("this project was moved here from %s, and its den %q has not moved along yet", l.Dir, l.Name)
+			return p
+		}
+	}
 	if r, ok := gitinfo.Find(dir); ok && r.Worktree {
 		p.msg = "this git worktree has no den of its own yet"
-		if d, ok := den.ForDir(dens, r.MainDir()); ok {
+		if d, ok := mainDen(dens, dir); ok {
 			p.try = fmt.Sprintf("stackden up, or `stackden up --from %s` to start with a copy of its databases", d.Name)
 		}
 	}
@@ -362,24 +398,17 @@ func (a *app) running(name string) (den.Den, error) {
 	case "restarting":
 		return d, problem{msg: fmt.Sprintf("den %q keeps restarting", d.Name), try: "stackden logs --den " + d.Name, code: exitNotRunning}
 	}
-	return d, problem{msg: fmt.Sprintf("den %q is stopped", d.Name), try: upCommand(d.Spec.Dir), code: exitNotRunning}
+	try := "stackden up"
+	if !a.isHere(d.Name) {
+		try += " " + quote(d.Spec.Dir)
+	}
+	return d, problem{msg: fmt.Sprintf("den %q is stopped", d.Name), try: try, code: exitNotRunning}
 }
 
-// upCommand is the `stackden up` for a project, as typed from where the user is.
-func upCommand(dir string) string {
-	if isHere(dir) {
-		return "stackden up"
-	}
-	return "stackden up " + quote(dir)
-}
-
-// isHere reports whether commands without a den's name mean the den of dir.
-func isHere(dir string) bool {
-	if inDen() {
-		return true
-	}
-	wd, err := workingDir()
-	return err == nil && (wd == dir || strings.HasPrefix(wd, strings.TrimSuffix(dir, "/")+"/"))
+// isHere reports whether commands typed here without a den's name mean this one.
+func (a *app) isHere(name string) bool {
+	d, err := a.find("")
+	return err == nil && d.Name == name
 }
 
 var plainWord = regexp.MustCompile(`^[a-zA-Z0-9_./:=@%+,-]+$`)
