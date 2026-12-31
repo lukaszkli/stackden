@@ -754,9 +754,9 @@ func TestMovedRepository(t *testing.T) {
 	}
 }
 
-// interrupt starts stackden, sends it a signal some time after it has said a phrase,
-// and returns what it said and how long it took to end.
-func interrupt(t *testing.T, dir string, sig syscall.Signal, phrase string, after time.Duration, args ...string) (said string, code int, took time.Duration) {
+// interrupt starts stackden, sends it a signal once it has said a phrase and wait
+// has returned, and says what it said and how long it took to end.
+func interrupt(t *testing.T, dir string, sig syscall.Signal, phrase string, wait func(), args ...string) (said string, code int, took time.Duration) {
 	t.Helper()
 	cmd := exec.Command(*bin, args...)
 	cmd.Dir = dir
@@ -771,7 +771,7 @@ func interrupt(t *testing.T, dir string, sig syscall.Signal, phrase string, afte
 	for lines := bufio.NewScanner(errs); lines.Scan(); {
 		said += lines.Text() + "\n"
 		if sent.IsZero() && strings.Contains(lines.Text(), phrase) {
-			time.Sleep(after)
+			wait()
 			sent = time.Now()
 			_ = cmd.Process.Signal(sig)
 		}
@@ -784,14 +784,16 @@ func interrupt(t *testing.T, dir string, sig syscall.Signal, phrase string, afte
 // den and spoil what the next `up` does.
 func TestInterruptedUp(t *testing.T) {
 	dir := shop(t, "e2e-stop")
-	sh(t, dir, `echo 'setup = ["sleep 600"]' > stackden.toml`)
+	sh(t, dir, `echo 'setup = ["touch begun; sleep 600"]' > stackden.toml`)
 	ok(t, dir, "trust", "--yes")
-	if said, code, took := interrupt(t, dir, syscall.SIGINT, "creating den", 8*time.Second, "up"); code != 130 || took > 10*time.Second {
+	begun := func() { sh(t, dir, "for i in $(seq 600); do [ -e begun ] && exit; sleep 0.1; done; exit 1") }
+	if said, code, took := interrupt(t, dir, syscall.SIGINT, "creating den", begun, "up"); code != 130 || took > 10*time.Second {
 		t.Errorf("Ctrl-C during setup: exit %d after %s\n%s", code, took, said)
 	}
-	sh(t, dir, "rm stackden.toml")
+	sh(t, dir, "rm stackden.toml begun")
+	after := func(d time.Duration) func() { return func() { time.Sleep(d) } }
 	if exec.Command("docker", "image", "inspect", "postgres:17-alpine").Run() == nil {
-		if said, code, took := interrupt(t, dir, syscall.SIGTERM, "copying image", time.Second, "up"); code != 143 || took > 5*time.Second {
+		if said, code, took := interrupt(t, dir, syscall.SIGTERM, "copying image", after(time.Second), "up"); code != 143 || took > 5*time.Second {
 			t.Errorf("SIGTERM while an image is copied: exit %d after %s\n%s", code, took, said)
 		}
 	}
@@ -800,7 +802,7 @@ func TestInterruptedUp(t *testing.T) {
 		sh(t, dir, "git checkout -q web/Dockerfile; echo 'RUN sleep 12"+then+"' >> web/Dockerfile")
 	}
 	slow(dir, "")
-	if said, code, took := interrupt(t, dir, syscall.SIGINT, "running: docker compose up", 5*time.Second, "up"); code != 130 || took > 10*time.Second {
+	if said, code, took := interrupt(t, dir, syscall.SIGINT, "running: docker compose up", after(5*time.Second), "up"); code != 130 || took > 10*time.Second {
 		t.Errorf("Ctrl-C during a build: exit %d after %s\n%s", code, took, said)
 	}
 	if r := run(t, dir, "exec", "pgrep -af 'compose|buildx|bake' | grep -v pgrep"); r.out != "" {
@@ -820,7 +822,7 @@ func TestInterruptedUp(t *testing.T) {
 	ok(t, dir, "stop")
 	two := filepath.Join(root, "e2e-stop-copy")
 	slow(two, " && exit 7")
-	if said, code, _ := interrupt(t, two, syscall.SIGTERM, "running: docker compose up", 5*time.Second, "up", "--from", "e2e-stop"); code != 143 {
+	if said, code, _ := interrupt(t, two, syscall.SIGTERM, "running: docker compose up", after(5*time.Second), "up", "--from", "e2e-stop"); code != 143 {
 		t.Errorf("SIGTERM during the first build of a copy: exit %d\n%s", code, said)
 	}
 	sh(t, two, "git checkout -q web/Dockerfile")
