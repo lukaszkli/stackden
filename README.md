@@ -58,8 +58,14 @@ db        healthy   localhost:5432          5432
 web       running   http://localhost:3000   3000
 ```
 
-Now `localhost:3000` shows the reviewer's version. One more command, or one click in the dashboard, and it shows yours again.
-The others keep running the whole time, each at an address of its own.
+Now `localhost:3000` shows the reviewer's version. One more command and it shows yours again. The others keep running the whole
+time, each at an address of its own.
+
+### Or do it in the browser
+
+Open **http://localhost:21000**. The dashboard lists all your dens with links to every service. "Use original ports" moves 3000,
+5432 and the rest to another den with one click. You can also start and stop dens there and read logs. It starts together with
+your first den; `stackden dash` prints its address.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
