@@ -1,0 +1,59 @@
+# Git worktrees and Docker Compose
+
+`git worktree` gives you a second checkout of a repository. Docker Compose does not play along: the second stack fails
+with `Bind for 0.0.0.0:3000 failed: port is already allocated`, or, with a fixed `name:` in the compose file, replaces the
+containers of the first one.
+
+With stackden each worktree gets its own den, so both stacks run unchanged:
+
+```
+cd ~/shop
+stackden up
+git worktree add ../shop-login -b login
+cd ../shop-login
+stackden up
+```
+
+## Start with a copy of the database
+
+```
+stackden up --from shop
+```
+
+This copies the databases, images and build cache of den `shop` into the new one. After that they are independent. The
+source must be stopped during the copy; if it is running, add `--pause-source` and stackden stops it, copies, and starts
+it again with the same containers.
+
+`--from` only works for a new den. To replace the data of an existing one, delete it first with
+`stackden rm --purge shop-login`.
+
+## Files git does not carry over
+
+A new worktree has no `.env`. stackden copies the one next to the compose file from the main checkout, unless the worktree
+already has one. List other ignored files in [`stackden.toml`](configuration.md):
+
+```toml
+copy = ["config/local.yaml", "certs"]
+```
+
+## Use the original ports
+
+The first den gets the original port numbers. Every den also has fixed numbers of its own between 21001 and 21999. To move
+the original ones to another den:
+
+```
+stackden use          # to the den of this directory
+stackden use shop     # to den "shop"
+```
+
+Existing connections to the old owner are closed. If another program on your machine has a port, `stackden status`
+says so and the other address keeps working.
+
+## Clean up
+
+```
+stackden rm --purge shop-login
+git worktree remove ../shop-login
+```
+
+Without `--purge` the databases stay, and `stackden ls` keeps listing them.

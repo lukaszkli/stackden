@@ -6,6 +6,8 @@ package main
 import (
 	"embed"
 	"os"
+	"regexp"
+	"runtime/debug"
 
 	"github.com/lukaszkli/stackden/internal/cli"
 )
@@ -17,5 +19,11 @@ var version = "dev"
 var plugin embed.FS
 
 func main() {
+	// `go install ...@latest` sets no flags, but records the module version.
+	if info, ok := debug.ReadBuildInfo(); ok && version == "dev" {
+		if m := regexp.MustCompile(`^v(\d+\.\d+\.\d+)$`).FindStringSubmatch(info.Main.Version); m != nil {
+			version = m[1]
+		}
+	}
 	os.Exit(cli.Main(version, plugin, os.Args[1:]))
 }

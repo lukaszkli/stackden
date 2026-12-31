@@ -50,4 +50,5 @@ COPY agent.md /etc/claude-code/CLAUDE.md
 
 ARG TARGETPLATFORM
 COPY $TARGETPLATFORM/stackden /usr/local/bin/stackden
+LABEL org.opencontainers.image.source=https://github.com/lukaszkli/stackden
 ENTRYPOINT ["/usr/local/bin/stackden"]
